@@ -16,6 +16,8 @@ Asset rows use a stable ID and include canonical/final URL, category/MIME, respo
 
 Browser response observation now retains bounded successful bodies in a per-page capture map while the page settles. Captures are associated by canonical URL and passed to asset registration before any direct request. A valid browser 200 body wins over an independent downloader result; browser 401/403/404/406 and network states stay distinct. Direct downloads use one bounded retry/backoff implementation with Retry-After support.
 
+Captured and downloaded JavaScript is recursively scanned for static and literal dynamic imports using the source module URL as the base. The archive rewriter preserves quote delimiters and resolves each specifier to its captured archive path. A module dependency that cannot be mapped is emitted as a `JAVASCRIPT_DEPENDENCY_UNAVAILABLE` warning and prevents `readyForLocalBrowsing`; runtime-computed paths are not assumed discoverable.
+
 1. `POST /api/projects/:id/crawl` creates a run and starts the Playwright crawler.
 2. The crawler validates public HTTP(S) targets, captures same-origin pages, observes browser resources, and performs bounded scroll/interaction discovery.
 3. Source HTML, settled DOM, CSS, JavaScript, network observations, and Performance entries are normalized and merged.

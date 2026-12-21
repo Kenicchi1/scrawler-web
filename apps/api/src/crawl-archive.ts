@@ -357,10 +357,15 @@ async function rewriteJavaScriptModules(
     .filter((entry) => entry.n && /^(?:\.{1,2}\/|\/|https?:\/\/|\/\/)/i.test(entry.n))
     .map((entry) => {
       const specifier = entry.n ?? "";
+      const originalLiteral = source.slice(entry.s, entry.e);
+      const delimiter = originalLiteral[0];
+      const wrapped = (delimiter === "\"" || delimiter === "'" || delimiter === "`") &&
+        originalLiteral.endsWith(delimiter);
+      const rewrittenSpecifier = rewriteReference(specifier, baseUrl, fromPath, new Map(), assetPaths);
       return {
         start: entry.s,
         end: entry.e,
-        replacement: rewriteReference(specifier, baseUrl, fromPath, new Map(), assetPaths)
+        replacement: wrapped ? `${delimiter}${rewrittenSpecifier}${delimiter}` : rewrittenSpecifier
       };
     })
     .filter((entry) => source.slice(entry.start, entry.end) !== entry.replacement)
@@ -752,23 +757,49 @@ export async function createCrawlArchive(
   const scriptUrls = new Set(
     pages.flatMap((page) => page.scriptUrls.map((url) => normalizedUrl(url, page.url)).filter((url): url is string => Boolean(url)))
   );
-  const javascriptRewriteWarnings: Array<{ url: string; reason: "JAVASCRIPT_PARSE_FAILED" }> = [];
+  const rewrittenTextAssetPaths = new Set<string>();
+  const javascriptRewriteWarnings: Array<{
+    url: string;
+    reason: "JAVASCRIPT_PARSE_FAILED" | "JAVASCRIPT_DEPENDENCY_UNAVAILABLE";
+    dependencyUrl?: string;
+  }> = [];
   for (const [url, archivePath] of assetPaths) {
-    const extension = path.extname(new URL(url).pathname).toLowerCase();
+    if (rewrittenTextAssetPaths.has(archivePath)) continue;
+    const sourceAsset = inventoryByUrl.get(url);
+    const sourceUrl = normalizedUrl(sourceAsset?.finalUrl ?? sourceAsset?.canonicalUrl ?? url, url) ?? url;
+    const extension = path.extname(new URL(sourceUrl).pathname).toLowerCase();
     if (!stylesheetUrls.has(url) && !scriptUrls.has(url) &&
       ![".css", ".js", ".mjs", ".m3u8", ".mpd"].includes(extension)) continue;
     const entry = files.get(archivePath);
     if (entry) {
+      rewrittenTextAssetPaths.add(archivePath);
       if ("filePath" in entry && fs.statSync(entry.filePath).size > MAX_TEXT_REWRITE_BYTES) continue;
       const source = "data" in entry ? entry.data : new Uint8Array(fs.readFileSync(entry.filePath));
       const contents = new TextDecoder().decode(source);
       if (extension === ".css" || stylesheetUrls.has(url)) {
-        files.set(archivePath, { data: strToU8(rewriteCss(contents, url, archivePath, pagePaths, assetPaths)) });
+        files.set(archivePath, { data: strToU8(rewriteCss(contents, sourceUrl, archivePath, pagePaths, assetPaths)) });
       } else if (scriptUrls.has(url) || extension === ".js" || extension === ".mjs") {
-        const rewritten = await rewriteJavaScriptModules(contents, url, archivePath, assetPaths);
+        const imports = parseJavaScriptImports(contents);
+        for (const imported of imports ?? []) {
+          if (!imported.n || !/^(?:\.{1,2}\/|\/|https?:\/\/|\/\/)/i.test(imported.n)) continue;
+          let dependencyUrl: string | null = null;
+          try {
+            dependencyUrl = normalizedUrl(imported.n, sourceUrl);
+          } catch {
+            dependencyUrl = null;
+          }
+          if (dependencyUrl && !assetPaths.has(dependencyUrl)) {
+            javascriptRewriteWarnings.push({
+              url: sourceUrl,
+              dependencyUrl,
+              reason: "JAVASCRIPT_DEPENDENCY_UNAVAILABLE"
+            });
+          }
+        }
+        const rewritten = await rewriteJavaScriptModules(contents, sourceUrl, archivePath, assetPaths);
         if (rewritten === null) {
-          files.set(archivePath, { data: strToU8(rewriteKnownAssetPaths(contents, url, assetPaths, true)) });
-          javascriptRewriteWarnings.push({ url, reason: "JAVASCRIPT_PARSE_FAILED" });
+          files.set(archivePath, { data: strToU8(rewriteKnownAssetPaths(contents, sourceUrl, assetPaths, true)) });
+          javascriptRewriteWarnings.push({ url: sourceUrl, reason: "JAVASCRIPT_PARSE_FAILED" });
         } else {
           files.set(archivePath, { data: strToU8(rewritten) });
         }
@@ -807,6 +838,15 @@ export async function createCrawlArchive(
       const category = resource.category ?? (url ? identifyAsset(url).category : "unknown");
       return criticalAssetCategories.has(category);
     });
+  const unavailableCriticalUrls = new Set(criticalResources
+    .filter((resource) => resource.path === null)
+    .map((resource) => normalizedUrl(resource.url, resource.url))
+    .filter((url): url is string => Boolean(url)));
+  const unlistedUnavailableDependencies = javascriptRewriteWarnings.filter((warning) =>
+    warning.reason === "JAVASCRIPT_DEPENDENCY_UNAVAILABLE" &&
+    warning.dependencyUrl !== undefined &&
+    !unavailableCriticalUrls.has(warning.dependencyUrl)
+  ).length;
   const pagesWithHtml = archivedPages.filter((page) => page.path !== null).length;
   const startPageIncluded = files.has("index.html");
 
@@ -850,7 +890,8 @@ export async function createCrawlArchive(
       pagesWithHtml,
       criticalResources: criticalResources.length,
       availableCriticalResources: criticalResources.filter((resource) => resource.path !== null).length,
-      unavailableCriticalResources: criticalResources.filter((resource) => resource.path === null).length,
+      unavailableCriticalResources: criticalResources.filter((resource) => resource.path === null).length +
+        unlistedUnavailableDependencies,
       readyForLocalBrowsing: javascriptRewriteWarnings.length === 0 &&
         startPageIncluded &&
         pagesWithHtml === archivedPages.length &&

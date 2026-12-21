@@ -654,6 +654,7 @@ export class Crawler {
       }
       const visited = new Set<string>();
       let pagesCrawled = 0;
+      let capturedBytesForRun = 0;
 
       while (queue.length > 0 && pagesCrawled < maxPages && !this.cancelled.has(runId)) {
         const item = queue.shift()!;
@@ -665,7 +666,6 @@ export class Crawler {
         const observedResources = new Map<string, Partial<BrowserResourceMetadata>>();
         const capturedBrowserResponses = new Map<string, CapturedBrowserResponse>();
         const pendingBrowserCaptures = new Map<string, Promise<void>>();
-        let capturedBytesForRun = 0;
         const interactionUrls = new Set<string>();
         let interactionDiscoveryActive = false;
         const recordBrowserResource = (resourceUrl: string, metadata: Partial<BrowserResourceMetadata>) => {
@@ -705,8 +705,9 @@ export class Crawler {
           };
           recordBrowserResource(request.url(), browserMetadata);
           if (!canonicalUrl || !["GET", "HEAD"].includes(request.method().toUpperCase()) ||
-            response.status() < 200 || response.status() >= 300) return;
-          if (capturedBrowserResponses.has(canonicalUrl) || capturedBytesForRun >= config.crawlerMaxTotalAssetBytes) return;
+            response.status() < 200 || response.status() >= 300 || response.status() === 206) return;
+          if (capturedBrowserResponses.has(canonicalUrl) || pendingBrowserCaptures.has(canonicalUrl) ||
+            capturedBytesForRun >= config.crawlerMaxTotalAssetBytes) return;
           if (Number.isSafeInteger(contentLength) && contentLength > config.crawlerMaxAssetBytes) return;
           const capture = (async () => {
             try {
@@ -1436,6 +1437,31 @@ export class Crawler {
     const queue = [...assetDiscoveries];
     let cursor = 0;
     let limitReached = false;
+    const enqueueTextReferences = (body: string, category: CrawlAsset["category"], mimeType: string | null, baseUrl: string) => {
+      const extension = path.extname(new URL(baseUrl).pathname).slice(1).toLowerCase();
+      const isTextResource = category === "stylesheet" || category === "script" ||
+        category === "data" && extension !== "lottie" ||
+        category === "image" && mimeType === "image/svg+xml" ||
+        ["m3u8", "mpd"].includes(extension);
+      if (!isTextResource || Buffer.byteLength(body) > MAX_INLINE_TEXT_ASSET_BYTES) return;
+      const nestedMethod = category === "stylesheet"
+        ? "css-reference"
+        : category === "script" ? "javascript-reference" : "embedded-resource-reference";
+      const references = category === "stylesheet"
+        ? extractCssResourceReferences(body, baseUrl)
+        : extractResourceReferences(body, mimeType ?? "", baseUrl)
+          .map((url) => ({ url, originalReference: url }));
+      const availableSlots = Math.max(0, config.crawlerMaxAssetsPerPage - seen.size - queue.length);
+      for (const reference of references.slice(0, availableSlots)) {
+        queue.push({
+          url: reference.url,
+          discoveryMethods: [nestedMethod],
+          sourceStylesheets: category === "stylesheet" ? [baseUrl] : [],
+          originalReferences: [reference.originalReference]
+        });
+      }
+      if (references.length > availableSlots) limitReached = true;
+    };
     while (cursor < queue.length && seen.size < config.crawlerMaxAssetsPerPage) {
       const discovery = queue[cursor++]!;
       const normalizedUrl = normalizeAssetUrl(discovery.url);
@@ -1567,6 +1593,12 @@ export class Crawler {
           });
           downloadedBytes += captured.bytes.length;
           count++;
+          enqueueTextReferences(
+            Buffer.from(captured.bytes).toString("utf8"),
+            metadata.category,
+            metadata.mimeType,
+            finalUrl
+          );
           continue;
         } catch (error) {
           fs.rmSync(temporaryPath, { force: true });
@@ -1757,31 +1789,7 @@ export class Crawler {
           count++;
           success = true;
 
-          const extension = metadata.extension ?? "";
-          const isTextResource = metadata.category === "stylesheet" || metadata.category === "script" ||
-            metadata.category === "data" && extension !== "lottie" ||
-            (metadata.category === "image" && metadata.mimeType === "image/svg+xml") ||
-            ["m3u8", "mpd"].includes(extension);
-          if (isTextResource && bytesReceived <= MAX_INLINE_TEXT_ASSET_BYTES) {
-            const nestedMethod = metadata.category === "stylesheet"
-              ? "css-reference"
-              : metadata.category === "script" ? "javascript-reference" : "embedded-resource-reference";
-            const text = fs.readFileSync(filePath, "utf8");
-            const references = metadata.category === "stylesheet"
-              ? extractCssResourceReferences(text, finalUrl)
-              : extractResourceReferences(text, metadata.mimeType ?? "", finalUrl)
-                .map((url) => ({ url, originalReference: url }));
-            const availableSlots = Math.max(0, config.crawlerMaxAssetsPerPage - seen.size - queue.length);
-            for (const reference of references.slice(0, availableSlots)) {
-              queue.push({
-                url: reference.url,
-                discoveryMethods: [nestedMethod],
-                sourceStylesheets: metadata.category === "stylesheet" ? [finalUrl] : [],
-                originalReferences: [reference.originalReference]
-              });
-            }
-            if (references.length > availableSlots) limitReached = true;
-          }
+          enqueueTextReferences(fs.readFileSync(filePath, "utf8"), metadata.category, metadata.mimeType, finalUrl);
           break;
         } catch (error) {
           if (fs.existsSync(temporaryPath)) fs.rmSync(temporaryPath, { force: true });

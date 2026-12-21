@@ -46,6 +46,62 @@ function createTestServer() {
   return { server: buildServer(database), database, directory };
 }
 
+function addArchiveScriptAsset(
+  database: Database,
+  artifactsPath: string,
+  projectId: string,
+  runId: string,
+  pageUrl: string,
+  url: string,
+  body: string
+): void {
+  const storedPath = crawlAssetPath(artifactsPath, runId, crawlPageKey(pageUrl), url);
+  fs.mkdirSync(path.dirname(storedPath), { recursive: true });
+  fs.writeFileSync(storedPath, body);
+  const parsedUrl = new URL(url);
+  const asset = database.registerCrawlAsset({
+    projectId,
+    runId,
+    url,
+    canonicalUrl: url,
+    category: "script",
+    filename: path.basename(parsedUrl.pathname),
+    extension: path.extname(parsedUrl.pathname).slice(1),
+    sourcePage: pageUrl,
+    discoveryMethod: "javascript-reference"
+  });
+  database.updateCrawlAsset(asset.id, {
+    downloadStatus: "downloaded",
+    mimeType: "text/javascript",
+    sizeBytes: Buffer.byteLength(body),
+    storagePath: path.relative(artifactsPath, storedPath).split(path.sep).join("/")
+  });
+}
+
+function addArchiveTestPage(database: Database, runId: string, url: string, assetUrls: string[]): void {
+  database.addCrawledPage({
+    runId,
+    url,
+    title: "Module fixture",
+    statusCode: 200,
+    crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
+    depth: 0,
+    htmlBytes: 120,
+    screenshotPath: null,
+    domSnapshotPath: null,
+    stylesheetUrls: [],
+    scriptUrls: [assetUrls[0]!],
+    assetUrls,
+    extractedCss: [],
+    downloadedAssets: assetUrls.length,
+    crawledAt: new Date().toISOString()
+  });
+}
+
 test("health endpoint reports a connected database", async () => {
   const { server, directory } = createTestServer();
   const response = await server.inject({ method: "GET", url: "/api/health" });
@@ -1480,6 +1536,132 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
 
   await server.close();
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("crawl archive captures static and dynamic relative module dependencies for localhost", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-module-archive-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Module archive", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/";
+  const entryUrl = "https://example.com/assets/entry.js";
+  const staticUrl = "https://example.com/assets/runtime/chunks/static.js";
+  const dynamicUrl = "https://example.com/assets/runtime/chunks/lazy.js?variant=blue";
+  const entryBody = 'import "./chunks/static.js"; export const load = () => import("./chunks/lazy.js?variant=blue#panel");';
+  addArchiveScriptAsset(database, artifactsPath, project.id, run.id, pageUrl, entryUrl, entryBody);
+  const entryAsset = database.getCrawlAssetByCanonicalUrl(run.id, entryUrl)!;
+  database.updateCrawlAsset(entryAsset.id, { finalUrl: "https://example.com/assets/runtime/entry.js" });
+  addArchiveScriptAsset(database, artifactsPath, project.id, run.id, pageUrl, staticUrl, "export const staticLoaded = true;");
+  addArchiveScriptAsset(database, artifactsPath, project.id, run.id, pageUrl, dynamicUrl, "export const lazyLoaded = true;");
+  const assetUrls = [entryUrl, staticUrl, dynamicUrl];
+  addArchiveTestPage(database, run.id, pageUrl, assetUrls);
+  fs.writeFileSync(crawlSourcePath(artifactsPath, run.id, crawlPageKey(pageUrl)),
+    '<!doctype html><script type="module" src="/assets/entry.js"></script>');
+  database.updateCrawlRun(run.id, { status: "completed", completedAt: new Date().toISOString(), pagesCrawled: 1 });
+
+  let localServer: http.Server | null = null;
+  try {
+    const stream = await createCrawlArchive(
+      database.getCrawlRun(run.id)!,
+      database.listCrawledPages(run.id),
+      artifactsPath,
+      database.listCrawlAssets(run.id),
+      database.getCrawlAssetReport(run.id)
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const archive = unzipSync(Buffer.concat(chunks));
+    const manifest = JSON.parse(strFromU8(archive["manifest.json"]!)) as {
+      offlineReadiness: { readyForLocalBrowsing: boolean; unavailableCriticalResources: number };
+      javascriptRewriteWarnings: Array<{ reason: string }>;
+    };
+    assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, true);
+    assert.equal(manifest.offlineReadiness.unavailableCriticalResources, 0);
+    assert.deepEqual(manifest.javascriptRewriteWarnings, []);
+    const entryArchivePath = "assets/example.com/assets/entry.js";
+    const archivedEntry = strFromU8(archive[entryArchivePath]!);
+    const dynamicSpecifier = archivedEntry.match(/import\(\s*["']([^"']+)["']\s*\)/)?.[1];
+    const staticSpecifier = archivedEntry.match(/import\s+["']([^"']+)["']/)?.[1];
+    assert.ok(dynamicSpecifier, archivedEntry);
+    assert.ok(staticSpecifier);
+    const localSpecifiers = [dynamicSpecifier, staticSpecifier];
+    assert.ok(localSpecifiers.every((specifier) => !specifier.startsWith("/assets/")));
+
+    localServer = http.createServer((request, response) => {
+      const archivePath = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname.slice(1));
+      const file = archive[archivePath];
+      if (!file) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      response.writeHead(200);
+      response.end(Buffer.from(file));
+    });
+    await new Promise<void>((resolve) => localServer!.listen(0, "127.0.0.1", resolve));
+    const address = localServer.address() as { port: number };
+    const localEntryUrl = `http://127.0.0.1:${address.port}/${entryArchivePath}`;
+    for (const specifier of localSpecifiers) {
+      const response = await fetch(new URL(specifier, localEntryUrl));
+      assert.equal(response.status, 200);
+    }
+  } finally {
+    if (localServer?.listening) {
+      await new Promise<void>((resolve, reject) =>
+        localServer!.close((error) => error ? reject(error) : resolve())
+      );
+    }
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("crawl manifest reports unavailable JavaScript dependencies and blocks offline readiness", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-missing-module-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Missing module", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/";
+  const entryUrl = "https://example.com/assets/entry.js";
+  const missingUrl = "https://example.com/assets/chunks/missing.js";
+  addArchiveScriptAsset(database, artifactsPath, project.id, run.id, pageUrl, entryUrl, 'import("./chunks/missing.js");');
+  addArchiveTestPage(database, run.id, pageUrl, [entryUrl, missingUrl]);
+  fs.writeFileSync(crawlSourcePath(artifactsPath, run.id, crawlPageKey(pageUrl)),
+    '<!doctype html><script type="module" src="/assets/entry.js"></script>');
+  database.updateCrawlRun(run.id, { status: "completed", completedAt: new Date().toISOString(), pagesCrawled: 1 });
+
+  try {
+    const stream = await createCrawlArchive(
+      database.getCrawlRun(run.id)!,
+      database.listCrawledPages(run.id),
+      artifactsPath,
+      database.listCrawlAssets(run.id),
+      database.getCrawlAssetReport(run.id)
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+    const archive = unzipSync(Buffer.concat(chunks));
+    const manifest = JSON.parse(strFromU8(archive["manifest.json"]!)) as {
+      offlineReadiness: { readyForLocalBrowsing: boolean; unavailableCriticalResources: number };
+      javascriptRewriteWarnings: Array<{ url: string; dependencyUrl?: string; reason: string }>;
+      pages: Array<{ resources: Array<{ url: string; path: string | null }> }>;
+    };
+    assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, false);
+    assert.equal(manifest.offlineReadiness.unavailableCriticalResources, 1);
+    assert.deepEqual(manifest.javascriptRewriteWarnings, [{
+      url: entryUrl,
+      dependencyUrl: missingUrl,
+      reason: "JAVASCRIPT_DEPENDENCY_UNAVAILABLE"
+    }]);
+    assert.equal(manifest.pages[0]?.resources.find((resource) => resource.url === missingUrl)?.path, null);
+  } finally {
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("crawl archive remains downloadable when a JavaScript asset cannot be parsed", async () => {

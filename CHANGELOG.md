@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed recursive dependency discovery for browser-captured JavaScript, corrected rewritten module literal quoting, and surfaced missing module dependencies in archive readiness diagnostics.
 - Added bounded reuse of successful Playwright response bodies for assets, including public JSON/XHR/fetch data and media, with browser/direct/existing provenance.
 - Improved HTTP status and MIME classification, HTML fallback diagnostics, retry reporting, and Retry-After/HTTP-date backoff handling.
 - Updated asset inventory to distinguish browser-captured, directly downloaded, and re-used stored resources.
