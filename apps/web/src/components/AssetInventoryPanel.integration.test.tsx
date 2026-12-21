@@ -5,7 +5,8 @@ import type {
   CrawlAssetFilters,
   CrawlAssetListResult,
   CrawlAssetSummary,
-  CrawledPage
+  CrawledPage,
+  CrawlRun
 } from "@extractor/shared";
 import { getCrawlAssetContentUrl, getCrawlAssets } from "../api";
 import { AssetInventoryPanel } from "./AssetInventoryPanel";
@@ -54,7 +55,13 @@ function asset(id: string, status: CrawlAssetSummary["downloadStatus"], category
     downloadStatus: status,
     sha256: status === "downloaded" ? "abcd" : null,
     duplicateOfId: null,
-    errorMessage: status === "failed" ? "HTTP_404" : null
+    errorMessage: status === "failed"
+      ? "HTTP_404"
+      : status === "blocked"
+        ? "PRIVATE_NETWORK_BLOCKED"
+        : status === "skipped"
+          ? "UNSUPPORTED_RESOURCE_TYPE"
+          : null
   };
 }
 
@@ -126,11 +133,11 @@ function result(items: CrawlAssetSummary[] = assets, offset = 0, total = assets.
   };
 }
 
-function mount(): { container: HTMLDivElement; root: Root } {
+function mount(inputPages = pages, runStatus: CrawlRun["status"] = "completed"): { container: HTMLDivElement; root: Root } {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  act(() => root.render(<AssetInventoryPanel runId="run-1" runStatus="completed" pages={pages} />));
+  act(() => root.render(<AssetInventoryPanel runId="run-1" runStatus={runStatus} pages={inputPages} />));
   return { container, root };
 }
 
@@ -245,6 +252,48 @@ describe("AssetInventoryPanel", () => {
       await Promise.resolve();
     });
     expect(vi.mocked(getCrawlAssets).mock.lastCall?.[1]?.offset).toBe(25);
+    act(() => app.root.unmount());
+  });
+
+  it("copies every failed, blocked, and skipped asset plus failed page diagnostics", async () => {
+    const failedAssets = Array.from({ length: 251 }, (_, index) => asset(`failed-${index}`, "failed"));
+    const issueAssets = [...failedAssets, asset("blocked-asset", "blocked"), asset("skipped-asset", "skipped")];
+    vi.mocked(getCrawlAssets).mockImplementation(async (_runId: string, filters: CrawlAssetFilters = {}) => {
+      const filtered = filters.status
+        ? issueAssets.filter((item) => item.downloadStatus === filters.status)
+        : issueAssets;
+      const offset = filters.offset ?? 0;
+      const limit = filters.limit ?? 25;
+      return result(filtered.slice(offset, offset + limit), offset, filtered.length);
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText }
+    });
+    const failedPage = { ...pages[0]!, crawlError: "NAVIGATION_TIMEOUT" };
+    const app = mount([failedPage]);
+    await act(async () => { await Promise.resolve(); });
+    const copyButton = Array.from(app.container.querySelectorAll("button"))
+      .find((button) => button.textContent?.includes("Copy all issues"));
+
+    await act(async () => {
+      copyButton?.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(writeText).toHaveBeenCalledOnce();
+    const copiedList = writeText.mock.calls[0]?.[0] as string;
+    expect(copiedList).toContain("[FAILED] failed-250.svg");
+    expect(copiedList).toContain("Reason: HTTP_404");
+    expect(copiedList).toContain("[BLOCKED] blocked-asset.svg");
+    expect(copiedList).toContain("Reason: PRIVATE_NETWORK_BLOCKED");
+    expect(copiedList).toContain("[SKIPPED] skipped-asset.svg");
+    expect(copiedList).toContain("[PAGE FAILED] Gallery");
+    expect(copiedList).toContain("Reason: NAVIGATION_TIMEOUT");
+    expect(vi.mocked(getCrawlAssets).mock.calls.some(([, filters]) =>
+      filters?.status === "failed" && filters.offset === 250
+    )).toBe(true);
     act(() => app.root.unmount());
   });
 });

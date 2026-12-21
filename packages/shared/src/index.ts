@@ -35,6 +35,14 @@ export interface ApiError {
 
 export type CrawlStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 
+export type CrawlWaitMode = "balanced" | "patient";
+
+export interface CrawlReadinessOptions {
+  waitMode: CrawlWaitMode;
+  readySelector?: string;
+  loadingSelector?: string;
+}
+
 export interface CrawlRun {
   id: string;
   projectId: string;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ArrowUpDown, ExternalLink, Eye, ShieldAlert } from "lucide-react";
+import { ArrowUpDown, Check, Copy, ExternalLink, Eye, ShieldAlert } from "lucide-react";
 import type {
   AssetCategory,
   AssetDownloadStatus,
@@ -11,6 +11,33 @@ import type {
 } from "@extractor/shared";
 import { getCrawlAssetContentUrl, getCrawlAssets } from "../api";
 import { Modal } from "./Modal";
+
+const issueStatuses = ["failed", "blocked", "skipped"] as const;
+
+async function getAllAssetsWithStatus(
+  runId: string,
+  status: (typeof issueStatuses)[number]
+): Promise<CrawlAssetSummary[]> {
+  const assets: CrawlAssetSummary[] = [];
+  let offset = 0;
+  let total = 0;
+  do {
+    const result = await getCrawlAssets(runId, {
+      status,
+      sortBy: "discoveredAt",
+      sortDir: "asc",
+      limit: 250,
+      offset
+    });
+    assets.push(...result.assets);
+    total = result.pagination.total;
+    if (result.assets.length === 0 && offset < total) {
+      throw new Error(`Could not load the complete ${status} asset list`);
+    }
+    offset += result.assets.length;
+  } while (offset < total);
+  return assets;
+}
 
 export function formatAssetBytes(value: number): string {
   if (value < 1024) return `${value} B`;
@@ -84,10 +111,17 @@ export function AssetInventoryPanel({ runId, runStatus, pages }: AssetInventoryP
   const [reloadKey, setReloadKey] = useState(0);
   const [selectedAsset, setSelectedAsset] = useState<CrawlAssetSummary | null>(null);
   const [previewError, setPreviewError] = useState(false);
+  const [copyingIssues, setCopyingIssues] = useState(false);
+  const [issueList, setIssueList] = useState("");
+  const [issueListError, setIssueListError] = useState("");
+  const [issuesCopied, setIssuesCopied] = useState(false);
 
   useEffect(() => {
     setSelectedAsset(null);
     setPage(0);
+    setIssueList("");
+    setIssueListError("");
+    setIssuesCopied(false);
   }, [runId]);
 
   useEffect(() => {
@@ -137,6 +171,11 @@ export function AssetInventoryPanel({ runId, runStatus, pages }: AssetInventoryP
 
   const report = result?.report;
   const totalPages = Math.max(1, Math.ceil((result?.pagination.total ?? 0) / pageSize));
+  const failedPages = pages.filter((item) => item.crawlError);
+  const issueCount = report
+    ? report.failedAssets + report.blockedAssets + report.skippedAssets + failedPages.length
+    : failedPages.length;
+  const runActive = runStatus === "pending" || runStatus === "running";
 
   const pageLimits = useMemo(() => {
     return pages.filter(
@@ -155,6 +194,60 @@ export function AssetInventoryPanel({ runId, runStatus, pages }: AssetInventoryP
       setSortDir("asc");
     }
     setPage(0);
+  }
+
+  async function copyIssueList() {
+    setCopyingIssues(true);
+    setIssueListError("");
+    setIssuesCopied(false);
+    try {
+      const assetsByStatus = await Promise.all(
+        issueStatuses.map(async (issueStatus) => ({
+          status: issueStatus,
+          assets: await getAllAssetsWithStatus(runId, issueStatus)
+        }))
+      );
+      const lines = [
+        `Scrawler crawl issue list`,
+        `Run ID: ${runId}`,
+        `Asset issues: ${assetsByStatus.reduce((total, group) => total + group.assets.length, 0)}`,
+        `Failed pages: ${failedPages.length}`
+      ];
+      for (const group of assetsByStatus) {
+        for (const asset of group.assets) {
+          lines.push(
+            "",
+            `[${group.status.toUpperCase()}] ${asset.filename ?? asset.url}`,
+            `URL: ${asset.url}`,
+            `Reason: ${asset.errorMessage ?? "No error details recorded"}`,
+            `HTTP status: ${asset.httpStatus ?? "—"}`,
+            `Browser status: ${asset.browserStatus ?? "—"}`,
+            `Browser error: ${asset.browserError ?? "—"}`,
+            `Retries: ${asset.retryCount}`,
+            `Source pages: ${asset.sourcePages.length > 0 ? asset.sourcePages.join(", ") : "Unavailable"}`
+          );
+        }
+      }
+      for (const page of failedPages) {
+        lines.push(
+          "",
+          `[PAGE FAILED] ${page.title || "Untitled page"}`,
+          `URL: ${page.url}`,
+          `Reason: ${page.crawlError}`
+        );
+      }
+      const content = lines.join("\n");
+      setIssueList(content);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard access is unavailable; select and copy the error list below.");
+      }
+      await navigator.clipboard.writeText(content);
+      setIssuesCopied(true);
+    } catch (requestError) {
+      setIssueListError(requestError instanceof Error ? requestError.message : "Could not copy the error list");
+    } finally {
+      setCopyingIssues(false);
+    }
   }
 
   const previewKind = selectedAsset ? getPreviewKind(selectedAsset) : null;
@@ -277,6 +370,44 @@ export function AssetInventoryPanel({ runId, runStatus, pages }: AssetInventoryP
             <article><span>Skipped</span><strong className={report.skippedAssets > 0 ? "asset-warning" : ""}>{report.skippedAssets.toLocaleString()}</strong></article>
             <article><span>Blocked</span><strong className={report.blockedAssets > 0 ? "asset-danger" : ""}>{report.blockedAssets.toLocaleString()}</strong></article>
             <article><span>Downloaded size</span><strong>{formatAssetBytes(report.totalDownloadedBytes)}</strong></article>
+          </div>
+        )}
+
+        {report && (
+          <div className="asset-issue-copy">
+            <div className="asset-issue-copy-heading">
+              <div>
+                <strong>Copy error list</strong>
+                <small>
+                  {issueCount.toLocaleString()} issue{issueCount === 1 ? "" : "s"} across failed, blocked, skipped assets, and failed pages
+                </small>
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void copyIssueList()}
+                disabled={copyingIssues || runActive || issueCount === 0}
+                aria-busy={copyingIssues}
+              >
+                {issuesCopied ? <Check size={14} /> : <Copy size={14} />}
+                <span>
+                  {copyingIssues
+                    ? "Collecting…"
+                    : issuesCopied
+                      ? "Copied"
+                      : runActive
+                        ? "Wait for crawl"
+                        : issueCount === 0
+                          ? "No errors to copy"
+                          : "Copy all issues"}
+                </span>
+              </button>
+            </div>
+            {runActive && issueCount > 0 && (
+              <small className="muted-note">Wait for the crawl to finish so the copied list includes its final results.</small>
+            )}
+            {issueListError && <div className="notice error asset-error" role="alert">{issueListError}</div>}
+            {issueList && <pre className="asset-issue-list" aria-label="Combined crawl error list">{issueList}</pre>}
           </div>
         )}
 

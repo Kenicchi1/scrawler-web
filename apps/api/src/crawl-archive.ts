@@ -8,7 +8,7 @@ import { init as initializeModuleLexer, parse as parseModule } from "es-module-l
 import { parse, serialize, type DefaultTreeAdapterMap } from "parse5";
 import { format } from "prettier";
 import type { CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun } from "@extractor/shared";
-import { findUniqueAssetFallbacks } from "./asset-intelligence.js";
+import { findUniqueAssetFallbacks, identifyAsset } from "./asset-intelligence.js";
 
 const MAX_TEXT_REWRITE_BYTES = 50 * 1024 * 1024;
 
@@ -180,6 +180,16 @@ function relativeArchivePath(fromPath: string, toPath: string): string {
   return relative.startsWith(".") ? relative : `./${relative}`;
 }
 
+function isUnavailableAssetReference(
+  reference: string,
+  baseUrl: string,
+  assetPaths: Map<string, string>,
+  unavailableAssetUrls: Set<string>
+): boolean {
+  const resolved = normalizedUrl(reference.trim(), baseUrl);
+  return Boolean(resolved && unavailableAssetUrls.has(resolved) && !assetPaths.has(resolved));
+}
+
 function encodeArchivePath(archivePath: string): string {
   return archivePath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
 }
@@ -225,10 +235,16 @@ function rewriteKnownAssetPaths(
       if (relativePath) {
         references.push(`${relativePath}${parsed.search}`, `./${relativePath}${parsed.search}`);
       }
+      references.push(`${parsed.pathname.replace(/^\/+/, "")}${parsed.search}`);
     }
     for (const reference of references) {
       const target = assetPaths.get(assetUrl)!;
-      const replacement = target.startsWith("/") ? target : `/${encodeArchivePath(target)}`;
+      const barePathReference = includeRelativeReferences &&
+        parsed.origin === base.origin &&
+        reference === `${parsed.pathname.replace(/^\/+/, "")}${parsed.search}`;
+      const replacement = target.startsWith("/")
+        ? target
+        : `${barePathReference ? "" : "/"}${encodeArchivePath(target)}`;
       replacements.set(reference, replacement);
       const escapedReference = reference.replace(/\//g, "\\/");
       if (escapedReference !== reference) replacements.set(escapedReference, replacement.replace(/\//g, "\\/"));
@@ -251,15 +267,18 @@ function rewriteSrcset(
   baseUrl: string,
   fromPath: string,
   pagePaths: Map<string, string>,
-  assetPaths: Map<string, string>
-): string {
+  assetPaths: Map<string, string>,
+  unavailableAssetUrls: Set<string> = new Set()
+): string | null {
   if (/data:/i.test(value)) return value;
-  return value.split(",").map((candidate) => {
+  const rewrittenCandidates = value.split(",").flatMap((candidate) => {
     const [url, ...descriptors] = candidate.trim().split(/\s+/);
     if (!url) return candidate;
+    if (isUnavailableAssetReference(url, baseUrl, assetPaths, unavailableAssetUrls)) return [];
     const rewritten = rewriteReference(url, baseUrl, fromPath, pagePaths, assetPaths);
-    return [rewritten, ...descriptors].join(" ");
-  }).join(", ");
+    return [[rewritten, ...descriptors].join(" ")];
+  });
+  return rewrittenCandidates.length > 0 ? rewrittenCandidates.join(", ") : null;
 }
 
 function rewriteCss(
@@ -267,17 +286,20 @@ function rewriteCss(
   baseUrl: string,
   fromPath: string,
   pagePaths: Map<string, string>,
-  assetPaths: Map<string, string>
+  assetPaths: Map<string, string>,
+  unavailableAssetUrls: Set<string> = new Set()
 ): string {
   const withUrls = css.replace(/url\(\s*(?:(["'])(.*?)\1|([^)]*?))\s*\)/gi, (match, quote: string | undefined, quoted: string | undefined, unquoted: string | undefined) => {
     const reference = (quoted ?? unquoted ?? "").trim();
     if (!reference) return match;
+    if (isUnavailableAssetReference(reference, baseUrl, assetPaths, unavailableAssetUrls)) return "url(\"data:,\")";
     const rewritten = rewriteReference(reference, baseUrl, fromPath, pagePaths, assetPaths);
     return `url("${rewritten}")`;
   });
-  const withImports = withUrls.replace(/(@import\s+)(["'])(.*?)\2/gi, (match, prefix: string, quote: string, reference: string) => {
+  const withImports = withUrls.replace(/(@import\s+)(["'])(.*?)\2;?/gi, (match, prefix: string, quote: string, reference: string) => {
+    if (isUnavailableAssetReference(reference, baseUrl, assetPaths, unavailableAssetUrls)) return "";
     const rewritten = rewriteReference(reference, baseUrl, fromPath, pagePaths, assetPaths);
-    return `${prefix}${quote}${rewritten}${quote}`;
+    return `${prefix}${quote}${rewritten}${quote};`;
   });
   return rewriteKnownAssetPaths(withImports, baseUrl, assetPaths);
 }
@@ -313,14 +335,24 @@ function rewriteDashManifest(
   );
 }
 
+function parseJavaScriptImports(source: string) {
+  try {
+    return parseModule(source)[0];
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Parse error @:")) return null;
+    throw error;
+  }
+}
+
 async function rewriteJavaScriptModules(
   source: string,
   baseUrl: string,
   fromPath: string,
   assetPaths: Map<string, string>
-): Promise<string> {
+): Promise<string | null> {
   await initializeModuleLexer;
-  const [imports] = parseModule(source);
+  const imports = parseJavaScriptImports(source);
+  if (!imports) return null;
   const edits = imports
     .filter((entry) => entry.n && /^(?:\.{1,2}\/|\/|https?:\/\/|\/\/)/i.test(entry.n))
     .map((entry) => {
@@ -338,7 +370,8 @@ async function rewriteJavaScriptModules(
   for (const edit of edits) {
     rewritten = `${rewritten.slice(0, edit.start)}${edit.replacement}${rewritten.slice(edit.end)}`;
   }
-  const [rewrittenImports] = parseModule(rewritten);
+  const rewrittenImports = parseJavaScriptImports(rewritten);
+  if (!rewrittenImports) return null;
   const importRanges = rewrittenImports
     .filter((entry) => Boolean(entry.n))
     .map((entry) => ({ start: entry.s, end: entry.e }));
@@ -354,22 +387,59 @@ function containsZeroProgressLoader(html: string): boolean {
   return /\bloading\s*0(?:\s*%|\b)/i.test(textContent(document).replace(/\s+/g, " "));
 }
 
+function renderedContentStats(html: string): { textCharacters: number; semanticElements: number } {
+  const document = parse(html);
+  const ignoredElements = new Set(["script", "style", "noscript", "template"]);
+  const semanticElementNames = new Set([
+    "a", "article", "aside", "audio", "button", "details", "figure", "h1", "h2", "h3",
+    "img", "input", "li", "main", "nav", "p", "section", "summary", "video"
+  ]);
+  let text = "";
+  let semanticElements = 0;
+  const visit = (node: DefaultTreeAdapterMap["node"]): void => {
+    if ("tagName" in node) {
+      if (ignoredElements.has(node.tagName)) return;
+      if (semanticElementNames.has(node.tagName)) semanticElements += 1;
+    }
+    if ("value" in node) text += node.value;
+    if ("childNodes" in node) node.childNodes.forEach(visit);
+  };
+  visit(document);
+  return {
+    textCharacters: text.replace(/\s+/g, " ").trim().length,
+    semanticElements
+  };
+}
+
+function settledHtmlHasMoreRenderedContent(originalHtml: string, settledHtml: string): boolean {
+  const original = renderedContentStats(originalHtml);
+  const settled = renderedContentStats(settledHtml);
+  const textGrowth = settled.textCharacters - original.textCharacters >= 120 &&
+    settled.textCharacters >= Math.max(160, original.textCharacters * 1.5);
+  const semanticGrowth = settled.semanticElements - original.semanticElements >= 8 &&
+    settled.semanticElements >= Math.max(12, original.semanticElements * 1.5);
+  return textGrowth || semanticGrowth;
+}
+
 function rewriteHtml(
   html: string,
   pageUrl: string,
   pagePath: string,
   pagePaths: Map<string, string>,
-  assetPaths: Map<string, string>
+  assetPaths: Map<string, string>,
+  unavailableAssetUrls: Set<string> = new Set()
 ): string {
   const document = parse(html);
   const rewriteNode = (node: DefaultTreeAdapterMap["node"]): void => {
     if ("tagName" in node) {
+      const rewrittenAttributes = [];
       for (const attribute of node.attrs) {
         if (["srcset", "imagesrcset", "data-srcset", "data-lazy-srcset"].includes(attribute.name)) {
-          attribute.value = rewriteSrcset(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
+          const rewritten = rewriteSrcset(attribute.value, pageUrl, pagePath, pagePaths, assetPaths, unavailableAssetUrls);
+          if (rewritten === null) continue;
+          attribute.value = rewritten;
         } else if ([
           "src",
-          "href",
           "poster",
           "xlink:href",
           "data-src",
@@ -379,14 +449,21 @@ function rewriteHtml(
           "data-bg",
           "data-poster"
         ].includes(attribute.name)) {
+          if (isUnavailableAssetReference(attribute.value, pageUrl, assetPaths, unavailableAssetUrls)) continue;
+          attribute.value = rewriteReference(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
+        } else if (attribute.name === "href") {
+          if (node.tagName === "link" &&
+            isUnavailableAssetReference(attribute.value, pageUrl, assetPaths, unavailableAssetUrls)) continue;
           attribute.value = rewriteReference(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
         } else if (attribute.name === "style") {
-          attribute.value = rewriteCss(attribute.value, pageUrl, pagePath, pagePaths, assetPaths);
+          attribute.value = rewriteCss(attribute.value, pageUrl, pagePath, pagePaths, assetPaths, unavailableAssetUrls);
         }
+        rewrittenAttributes.push(attribute);
       }
+      node.attrs.splice(0, node.attrs.length, ...rewrittenAttributes);
       if (node.tagName === "style") {
         for (const child of node.childNodes) {
-          if ("value" in child) child.value = rewriteCss(child.value, pageUrl, pagePath, pagePaths, assetPaths);
+          if ("value" in child) child.value = rewriteCss(child.value, pageUrl, pagePath, pagePaths, assetPaths, unavailableAssetUrls);
         }
       } else if (node.tagName === "script") {
         for (const child of node.childNodes) {
@@ -421,7 +498,9 @@ export async function rewriteCrawlPreviewJavaScript(
   scriptUrl: string,
   assetPaths: Map<string, string>
 ): Promise<string> {
-  return rewriteJavaScriptModules(source, scriptUrl, "", assetPaths);
+  const rewritten = await rewriteJavaScriptModules(source, scriptUrl, "", assetPaths);
+  if (rewritten === null) throw new Error("JAVASCRIPT_PARSE_FAILED");
+  return rewritten;
 }
 
 export async function createDirectoryArchive(directory: string): Promise<Readable> {
@@ -573,6 +652,21 @@ export async function createCrawlArchive(
     }
   });
 
+  const unavailableAssetUrls = new Set<string>();
+  for (const asset of assets) {
+    for (const alias of [asset.url, asset.canonicalUrl, asset.finalUrl]) {
+      if (!alias) continue;
+      const normalized = normalizedUrl(alias, asset.url);
+      if (normalized && !assetPaths.has(normalized)) unavailableAssetUrls.add(normalized);
+    }
+  }
+  for (const page of pages) {
+    for (const resourceUrl of page.assetUrls) {
+      const normalized = normalizedUrl(resourceUrl, page.url);
+      if (normalized && !assetPaths.has(normalized)) unavailableAssetUrls.add(normalized);
+    }
+  }
+
   const archivedPages = [];
   for (const [index, page] of pages.entries()) {
     const pageNumber = index + 1;
@@ -581,20 +675,33 @@ export async function createCrawlArchive(
     const rawSource = crawlSourcePath(artifactsPath, run.id, pageKeys[index]);
     const settledHtml = safeArtifactPath(artifactsPath, page.domSnapshotPath);
     const originalHtml = safeArtifactPath(artifactsPath, rawSource);
-    const hasOriginalHtml = originalHtml && fs.existsSync(originalHtml);
-    const hasSettledHtml = settledHtml && fs.existsSync(settledHtml);
-    const useSettledHtml = hasOriginalHtml && hasSettledHtml &&
-      containsZeroProgressLoader(fs.readFileSync(originalHtml, "utf8")) &&
-      !containsZeroProgressLoader(fs.readFileSync(settledHtml, "utf8"));
-    const sourceHtml = useSettledHtml ? settledHtml : hasOriginalHtml ? originalHtml : settledHtml;
+    const originalHtmlContent = originalHtml && fs.existsSync(originalHtml)
+      ? fs.readFileSync(originalHtml, "utf8")
+      : null;
+    const settledHtmlContent = settledHtml && fs.existsSync(settledHtml)
+      ? fs.readFileSync(settledHtml, "utf8")
+      : null;
+    const useSettledHtml = originalHtmlContent !== null && settledHtmlContent !== null && (
+      containsZeroProgressLoader(originalHtmlContent) && !containsZeroProgressLoader(settledHtmlContent) ||
+      settledHtmlHasMoreRenderedContent(originalHtmlContent, settledHtmlContent)
+    );
+    const htmlToArchive = useSettledHtml ? settledHtmlContent : originalHtmlContent ?? settledHtmlContent;
+    const htmlSource = useSettledHtml
+      ? "settled-dom"
+      : originalHtmlContent !== null
+        ? "source-html"
+        : settledHtmlContent !== null
+          ? "settled-dom"
+          : null;
     let htmlPath: string | null = null;
-    if (sourceHtml && fs.existsSync(sourceHtml) && fs.lstatSync(sourceHtml).isFile()) {
+    if (htmlToArchive !== null) {
       const rewrittenHtml = rewriteHtml(
-        fs.readFileSync(sourceHtml, "utf8"),
+        htmlToArchive,
         page.url,
         pagePath,
         pagePaths,
-        assetPaths
+        assetPaths,
+        unavailableAssetUrls
       );
       files.set(pagePath, {
         data: strToU8(await format(rewrittenHtml, { parser: "html", embeddedLanguageFormatting: "off" }))
@@ -611,6 +718,7 @@ export async function createCrawlArchive(
       crawlError: page.crawlError,
       depth: page.depth,
       path: htmlPath,
+      htmlSource,
       screenshotPath: hasScreenshot ? screenshotPath : null,
       stylesheets: page.stylesheetUrls.map((url) => ({
         url,
@@ -643,6 +751,7 @@ export async function createCrawlArchive(
   const scriptUrls = new Set(
     pages.flatMap((page) => page.scriptUrls.map((url) => normalizedUrl(url, page.url)).filter((url): url is string => Boolean(url)))
   );
+  const javascriptRewriteWarnings: Array<{ url: string; reason: "JAVASCRIPT_PARSE_FAILED" }> = [];
   for (const [url, archivePath] of assetPaths) {
     const extension = path.extname(new URL(url).pathname).toLowerCase();
     if (!stylesheetUrls.has(url) && !scriptUrls.has(url) &&
@@ -655,7 +764,13 @@ export async function createCrawlArchive(
       if (extension === ".css" || stylesheetUrls.has(url)) {
         files.set(archivePath, { data: strToU8(rewriteCss(contents, url, archivePath, pagePaths, assetPaths)) });
       } else if (scriptUrls.has(url) || extension === ".js" || extension === ".mjs") {
-        files.set(archivePath, { data: strToU8(await rewriteJavaScriptModules(contents, url, archivePath, assetPaths)) });
+        const rewritten = await rewriteJavaScriptModules(contents, url, archivePath, assetPaths);
+        if (rewritten === null) {
+          files.set(archivePath, { data: strToU8(rewriteKnownAssetPaths(contents, url, assetPaths, true)) });
+          javascriptRewriteWarnings.push({ url, reason: "JAVASCRIPT_PARSE_FAILED" });
+        } else {
+          files.set(archivePath, { data: strToU8(rewritten) });
+        }
       } else if (extension === ".m3u8") {
         files.set(archivePath, { data: strToU8(rewriteHlsManifest(contents, url, archivePath, assetPaths)) });
       } else {
@@ -683,6 +798,16 @@ export async function createCrawlArchive(
     const entry = files.get(archivePath);
     if (entry && !files.has(alias)) files.set(alias, entry);
   }
+
+  const criticalAssetCategories = new Set(["stylesheet", "script", "image", "font", "media"]);
+  const criticalResources = archivedPages.flatMap((page) => page.resources)
+    .filter((resource) => {
+      const url = normalizedUrl(resource.url, resource.url);
+      const category = resource.category ?? (url ? identifyAsset(url).category : "unknown");
+      return criticalAssetCategories.has(category);
+    });
+  const pagesWithHtml = archivedPages.filter((page) => page.path !== null).length;
+  const startPageIncluded = files.has("index.html");
 
   const assetRoot = path.resolve(artifactsPath, `${run.id}-assets`);
   const artifactsRoot = path.resolve(artifactsPath);
@@ -718,8 +843,23 @@ export async function createCrawlArchive(
       maxDepth: run.maxDepth,
       pagesCrawled: run.pagesCrawled
     },
+    offlineReadiness: {
+      startPageIncluded,
+      capturedPages: archivedPages.length,
+      pagesWithHtml,
+      criticalResources: criticalResources.length,
+      availableCriticalResources: criticalResources.filter((resource) => resource.path !== null).length,
+      unavailableCriticalResources: criticalResources.filter((resource) => resource.path === null).length,
+      readyForLocalBrowsing: javascriptRewriteWarnings.length === 0 &&
+        startPageIncluded &&
+        pagesWithHtml === archivedPages.length &&
+        criticalResources.every((resource) => resource.path !== null),
+      pageLimitReached: run.pagesCrawled >= run.maxPages,
+      runtimeBehaviorTested: false
+    },
     pages: archivedPages,
     assets: archivedAssets,
+    javascriptRewriteWarnings,
     assetReport,
     unmappedAssets,
     limitations: [
@@ -733,8 +873,8 @@ export async function createCrawlArchive(
   files.set("README.txt", { data: strToU8(
     "Scrawler website archive\n\n" +
     "Serve this folder over HTTP (for example: python -m http.server 8000) and open http://localhost:8000. Opening over file:// can block JavaScript modules and other browser features. The crawl's starting page is at root index.html, including when it redirected; other pages keep their original URL paths.\n" +
-    "Pages prefer the original server HTML to preserve the DOM structure expected by page scripts, except when it contains a zero-progress loading state that the captured settled DOM has cleared. HTML is formatted without reformatting inline scripts, and known local references plus captured same-origin Next.js chunks are rewritten to use archived files. Runtime scripts may still need original APIs, authentication, or uncaptured resources.\n" +
-    "See manifest.json for source URLs, capture status, and limitations.\n" +
+    "Pages prefer the original server HTML to preserve the DOM structure expected by page scripts, except when it contains a zero-progress loading state cleared by the settled DOM or the settled DOM contains substantially more rendered content than the raw response. HTML is formatted without reformatting inline scripts, and known local references plus captured same-origin Next.js chunks are rewritten to use archived files. Runtime scripts may still need original APIs, authentication, or uncaptured resources.\n" +
+    "See manifest.json for source URLs, capture status, JavaScript rewrite warnings, and limitations.\n" +
     "Use this archive only for websites you own or are authorized to archive.\n"
   ) });
   return createZipStream(files);

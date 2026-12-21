@@ -7,6 +7,7 @@ import os from "node:os";
 import { unzipSync, strFromU8 } from "fflate";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { chromium, type Page } from "playwright";
 import { buildServer } from "../src/index.js";
 import { Database } from "../src/database.js";
 import { createCrawlArchive, crawlAssetPath, crawlPageKey, crawlSourcePath } from "../src/crawl-archive.js";
@@ -15,7 +16,9 @@ import {
   extractCssomResourceReferences,
   extractHtmlResourceReferences,
   extractResourceReferences,
+  classifyAssetHttpFailure,
   createAssetRequestHeaders,
+  Crawler,
   identifyAssetResponse,
   isCloudflareRumTelemetryUrl,
   isFrameworkTransportResource,
@@ -68,7 +71,7 @@ test("persists crawl errors on failed pages", () => {
     depth: 1,
     htmlBytes: 0,
     screenshotPath: null,
-    domSnapshotPath: null,
+    domSnapshotPath: htmlPath,
     stylesheetUrls: [],
     scriptUrls: [],
     assetUrls: [],
@@ -326,6 +329,8 @@ test("asset normalization, type recognition, image metadata, and file hashing ar
   assert.equal(normalizeAssetUrl("https://user:pass@example.com/hero.png"), null);
   assert.equal(identifyAsset("https://example.com/app.js", "text/javascript; charset=utf-8").category, "script");
   assert.equal(identifyAsset("https://example.com/image.jpg", "text/html").category, "unknown");
+  assert.equal(identifyAsset("https://example.com/intro.lottie").category, "data");
+  assert.equal(identifyAsset("https://example.com/intro.gif").category, "image");
   const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
   assert.equal(validateAssetContent(pngSignature, "image", "image/png", "png"), null);
   assert.equal(validateAssetContent(pngSignature, "image", "application/octet-stream", "png"), null);
@@ -481,6 +486,65 @@ test("blocks private-network crawl targets", async () => {
   assert.equal(response.json().error.code, "PRIVATE_NETWORK_BLOCKED");
   await server.close();
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("validates crawl readiness options before starting a crawl", async () => {
+  const { server, database, directory } = createTestServer();
+  const project = database.createProject({ name: "Readiness options", targetUrl: "https://example.com/" });
+  const invalidMode = await server.inject({
+    method: "POST",
+    url: `/api/projects/${project.id}/crawl`,
+    payload: { waitMode: "forever" }
+  });
+  assert.equal(invalidMode.statusCode, 400);
+  assert.equal(invalidMode.json().error.code, "INVALID_WAIT_MODE");
+
+  const invalidSelector = await server.inject({
+    method: "POST",
+    url: `/api/projects/${project.id}/crawl`,
+    payload: { readySelector: " " }
+  });
+  assert.equal(invalidSelector.statusCode, 400);
+  assert.equal(invalidSelector.json().error.code, "INVALID_READINESS_SELECTOR");
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("page readiness callbacks execute in Chromium without Node-only helpers", async (context) => {
+  const browserRoot = path.join(os.homedir(), "AppData", "Local", "ms-playwright");
+  const chromiumDirectories = fs.existsSync(browserRoot)
+    ? fs.readdirSync(browserRoot).filter((entry) => entry.startsWith("chromium-")).sort().reverse()
+    : [];
+  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE && fs.existsSync(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE)
+    ? process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+    : chromiumDirectories
+      .map((directory) => path.join(browserRoot, directory, "chrome-win64", "chrome.exe"))
+      .find((candidate) => fs.existsSync(candidate));
+  if (!executablePath) {
+    context.skip("A local Chromium executable is not installed");
+    return;
+  }
+
+  const browser = await chromium.launch({ headless: true, executablePath });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(
+      '<div class="custom-wait">Loading</div><main hidden>Ready</main><script>setTimeout(() => { document.querySelector(".custom-wait")?.remove(); document.querySelector("main")?.removeAttribute("hidden"); }, 700);</script>'
+    );
+    const crawler = new Crawler();
+    const waitForPageSettle: (
+      page: Page,
+      options: { waitMode: "balanced"; readySelector: string; loadingSelector: string }
+    ) => Promise<string[]> = Reflect.get(crawler, "waitForPageSettle");
+    const warnings = await waitForPageSettle.call(crawler, page, {
+      waitMode: "balanced",
+      readySelector: "main",
+      loadingSelector: ".custom-wait"
+    });
+    assert.deepEqual(warnings, []);
+  } finally {
+    await browser.close();
+  }
 });
 
 test("URL safety rejects special-use addresses and mixed public/private DNS answers", async () => {
@@ -1173,7 +1237,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   fs.mkdirSync(artifactsPath, { recursive: true });
   const database = new Database(path.join(directory, "test.db"));
   const project = database.createProject({ name: "Archive fixture", targetUrl: "https://example.com/" });
-  const run = database.createCrawlRun(project.id, 1, 0);
+  const run = database.createCrawlRun(project.id, 2, 1);
   const htmlPath = path.join(artifactsPath, `${run.id}-1.html`);
   const screenshotPath = path.join(artifactsPath, `${run.id}-1.png`);
   const assetUrl = "https://example.com/styles/site.css";
@@ -1182,6 +1246,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const nextChunkUrl = "https://example.com/_next/static/chunks/869-runtime.js?dpl=fixture";
   const imageUrl = "https://example.com/images/hero.png";
   const missingImageUrl = "https://example.com/assets/hero.png";
+  const telemetryUrl = "https://analytics.example.net/g/collect?v=2";
   const mediaUrl = "https://media.example.net/audio/theme.mp3";
   const playlistUrl = "https://media.example.net/video/master.m3u8";
   const segmentUrl = "https://media.example.net/video/segment-001.ts";
@@ -1227,7 +1292,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     domSnapshotPath: htmlPath,
     stylesheetUrls: [assetUrl],
     scriptUrls: [],
-    assetUrls: [assetUrl, scriptUrl, moduleUrl, nextChunkUrl, imageUrl, missingImageUrl, mediaUrl, playlistUrl, segmentUrl],
+    assetUrls: [assetUrl, scriptUrl, moduleUrl, nextChunkUrl, imageUrl, missingImageUrl, mediaUrl, playlistUrl, segmentUrl, telemetryUrl],
     extractedCss: [],
     downloadedAssets: 7,
     crawledAt: "2026-12-02T00:00:00.000Z"
@@ -1291,6 +1356,22 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     downloadStatus: "failed",
     errorMessage: "HTTP_404"
   });
+  const telemetryAsset = database.registerCrawlAsset({
+    projectId: project.id,
+    runId: run.id,
+    url: telemetryUrl,
+    canonicalUrl: telemetryUrl,
+    category: "unknown",
+    filename: "collect",
+    extension: null,
+    sourcePage: "https://example.com/",
+    discoveryMethod: "browser-network"
+  });
+  database.updateCrawlAsset(telemetryAsset.id, {
+    httpStatus: 204,
+    downloadStatus: "failed",
+    errorMessage: "EMPTY_ASSET_RESPONSE"
+  });
   const server = buildServer(database, artifactsPath);
   const inProgress = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
   assert.equal(inProgress.statusCode, 409);
@@ -1324,6 +1405,17 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   assert.equal(strFromU8(contents["README.txt"]!).includes("authorized to archive"), true);
   const manifest = JSON.parse(strFromU8(contents["manifest.json"]!)) as {
     format: string;
+    offlineReadiness: {
+      startPageIncluded: boolean;
+      capturedPages: number;
+      pagesWithHtml: number;
+      criticalResources: number;
+      availableCriticalResources: number;
+      unavailableCriticalResources: number;
+      readyForLocalBrowsing: boolean;
+      pageLimitReached: boolean;
+      runtimeBehaviorTested: boolean;
+    };
     assetReport: { downloadedAssets: number; failedAssets: number };
     assets: Array<{
       url: string;
@@ -1336,11 +1428,26 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
       sourceStylesheets: string[];
       originalReferences: string[];
     }>;
-    pages: Array<{ resources: Array<{ url: string; path: string | null; downloadStatus: string | null }> }>;
+    pages: Array<{
+      htmlSource: "source-html" | "settled-dom" | null;
+      resources: Array<{ url: string; path: string | null; downloadStatus: string | null }>;
+    }>;
   };
   assert.equal(manifest.format, "scrawler-crawl-archive-v1");
+  assert.deepEqual(manifest.offlineReadiness, {
+    startPageIncluded: true,
+    capturedPages: 2,
+    pagesWithHtml: 2,
+    criticalResources: 9,
+    availableCriticalResources: 9,
+    unavailableCriticalResources: 0,
+    readyForLocalBrowsing: true,
+    pageLimitReached: true,
+    runtimeBehaviorTested: false
+  });
+  assert.equal(manifest.pages[0]?.htmlSource, "source-html");
   assert.equal(manifest.assetReport.downloadedAssets, 1);
-  assert.equal(manifest.assetReport.failedAssets, 1);
+  assert.equal(manifest.assetReport.failedAssets, 2);
   const inventoryImage = manifest.assets.find((asset) => asset.url === imageUrl);
   assert.equal(inventoryImage?.available, true);
   assert.equal(inventoryImage?.downloadStatus, "downloaded");
@@ -1360,6 +1467,9 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const missingResource = manifest.pages[0]?.resources.find((resource) => resource.url === missingImageUrl);
   assert.equal(missingResource?.path, "assets/example.com/images/hero.png");
   assert.equal(missingResource?.downloadStatus, "failed");
+  const telemetryResource = manifest.pages[0]?.resources.find((resource) => resource.url === telemetryUrl);
+  assert.equal(telemetryResource?.downloadStatus, "failed");
+  assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, true);
   const archivedImage = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("hero.png"))?.path;
   assert.equal(archivedImage, "assets/example.com/images/hero.png");
   const archivedMedia = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("theme.mp3"))?.path;
@@ -1369,6 +1479,163 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   assert.equal(strFromU8(contents["assets/media.example.net/video/segment-001.ts"]!), "video fixture");
 
   await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("crawl archive remains downloadable when a JavaScript asset cannot be parsed", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-invalid-script-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Invalid script", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/";
+  const scriptUrl = "https://example.com/assets/broken.js";
+  const faviconUrl = "https://example.com/Photo.jpg";
+  const scriptPath = crawlAssetPath(artifactsPath, run.id, crawlPageKey(pageUrl), scriptUrl);
+  const htmlPath = path.join(artifactsPath, `${run.id}-page.html`);
+  fs.mkdirSync(path.dirname(scriptPath), { recursive: true });
+  fs.writeFileSync(scriptPath, 'const __vite__mapDeps = (m.f || (m.f = ["assets/broken.js"])); import {');
+  fs.writeFileSync(htmlPath, '<!doctype html><link rel="icon" href="/Photo.jpg"><img src="/Photo.jpg" srcset="/Photo.jpg 1x">');
+  database.addCrawledPage({
+    runId: run.id,
+    url: pageUrl,
+    title: "Invalid script",
+    statusCode: 200,
+    crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
+    depth: 0,
+    htmlBytes: 36,
+    screenshotPath: null,
+    domSnapshotPath: null,
+    stylesheetUrls: [],
+    scriptUrls: [scriptUrl],
+    assetUrls: [scriptUrl],
+    extractedCss: [],
+    downloadedAssets: 1,
+    crawledAt: new Date().toISOString()
+  });
+  const asset = database.registerCrawlAsset({
+    projectId: project.id,
+    runId: run.id,
+    url: scriptUrl,
+    canonicalUrl: scriptUrl,
+    category: "script",
+    filename: "broken.js",
+    extension: "js",
+    sourcePage: pageUrl,
+    discoveryMethod: "rendered-dom"
+  });
+  database.updateCrawlAsset(asset.id, {
+    downloadStatus: "downloaded",
+    mimeType: "application/javascript",
+    storagePath: path.relative(artifactsPath, scriptPath).split(path.sep).join("/")
+  });
+  const unavailableImage = database.registerCrawlAsset({
+    projectId: project.id,
+    runId: run.id,
+    url: faviconUrl,
+    canonicalUrl: faviconUrl,
+    category: "image",
+    filename: "Photo.jpg",
+    extension: "jpg",
+    sourcePage: pageUrl,
+    discoveryMethod: "source-html"
+  });
+  database.updateCrawlAsset(unavailableImage.id, {
+    downloadStatus: "skipped",
+    mimeType: "text/html",
+    httpStatus: 200,
+    errorMessage: "NON_ASSET_HTML_RESPONSE"
+  });
+  database.updateCrawlRun(run.id, { status: "completed", completedAt: new Date().toISOString(), pagesCrawled: 1 });
+  const server = buildServer(database, artifactsPath);
+
+  const response = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
+  assert.equal(response.statusCode, 200);
+  const contents = unzipSync(new Uint8Array(response.rawPayload));
+  assert.equal(
+    strFromU8(contents["assets/example.com/assets/broken.js"]!),
+    'const __vite__mapDeps = (m.f || (m.f = ["assets/example.com/assets/broken.js"])); import {'
+  );
+  assert.doesNotMatch(strFromU8(contents["assets/example.com/assets/broken.js"]!), /\["\/assets\//);
+  assert.doesNotMatch(strFromU8(contents["index.html"]!), /\b(?:href|src|srcset)="\/Photo\.jpg/);
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]!)) as {
+    javascriptRewriteWarnings: Array<{ url: string; reason: string }>;
+    offlineReadiness: { readyForLocalBrowsing: boolean };
+  };
+  assert.deepEqual(manifest.javascriptRewriteWarnings, [{
+    url: scriptUrl,
+    reason: "JAVASCRIPT_PARSE_FAILED"
+  }]);
+  assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, false);
+
+  await server.close();
+  fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("crawl archive uses rendered DOM when the original HTML is only a client-rendered shell", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-rendered-shell-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Rendered shell", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/";
+  const pageKey = crawlPageKey(pageUrl);
+  const originalHtml = "<!doctype html><html><head><title>Portfolio</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script></body></html>";
+  const renderedProjects = Array.from({ length: 12 }, (_, index) =>
+    `<article><h2>Project ${index + 1}</h2><p>Rendered portfolio project content ${index + 1}</p></article>`
+  ).join("");
+  const settledHtml = `<!doctype html><html><head><title>Portfolio</title></head><body><main data-capture="settled"><h1>Portfolio</h1>${renderedProjects}</main><script src="/app.js"></script></body></html>`;
+  const sourcePath = crawlSourcePath(artifactsPath, run.id, pageKey);
+  const snapshotPath = path.join(artifactsPath, `${run.id}-${pageKey}.html`);
+  fs.writeFileSync(sourcePath, originalHtml);
+  fs.writeFileSync(snapshotPath, settledHtml);
+  database.addCrawledPage({
+    runId: run.id,
+    url: pageUrl,
+    title: "Portfolio",
+    statusCode: 200,
+    crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
+    depth: 0,
+    htmlBytes: Buffer.byteLength(settledHtml),
+    screenshotPath: null,
+    domSnapshotPath: snapshotPath,
+    stylesheetUrls: [],
+    scriptUrls: ["https://example.com/app.js"],
+    assetUrls: [],
+    extractedCss: [],
+    downloadedAssets: 0,
+    crawledAt: new Date().toISOString()
+  });
+  database.updateCrawlRun(run.id, {
+    status: "completed",
+    completedAt: new Date().toISOString(),
+    pagesCrawled: 1
+  });
+
+  const archive = await createCrawlArchive(database.getCrawlRun(run.id)!, database.listCrawledPages(run.id), artifactsPath);
+  const chunks: Buffer[] = [];
+  for await (const chunk of archive) chunks.push(Buffer.from(chunk));
+  const contents = unzipSync(new Uint8Array(Buffer.concat(chunks)));
+  const rootPage = strFromU8(contents["index.html"]!);
+  const manifest = JSON.parse(strFromU8(contents["manifest.json"]!)) as {
+    pages: Array<{ htmlSource: string | null }>;
+  };
+  assert.match(rootPage, /data-capture="settled"/);
+  assert.match(rootPage, /Project 12/);
+  assert.doesNotMatch(rootPage, /id="root"/);
+  assert.equal(manifest.pages[0]?.htmlSource, "settled-dom");
+
+  database.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
 
@@ -1420,6 +1687,23 @@ test("resource discovery follows CSS, JavaScript, JSON, SVG, and streaming refer
     "https://example.com/config"
   );
   assert.deepEqual(json, ["https://example.com/animations/intro.lottie"]);
+  const lottieAssets = extractResourceReferences(
+    JSON.stringify({ assets: [{ u: "images/", p: "image_0.png" }, { u: "", p: "https://cdn.example.com/image_1.webp" }] }),
+    "application/json",
+    "https://example.com/animations/intro.json"
+  );
+  assert.deepEqual(lottieAssets, [
+    "https://example.com/animations/images/image_0.png",
+    "https://cdn.example.com/image_1.webp"
+  ]);
+  const animationAttributes = extractHtmlResourceReferences(
+    '<div data-lottie="/animations/intro.json" data-animation-src="assets/pulse.webp" data-animation="fade-in"></div>',
+    "https://example.com/"
+  ).sort();
+  assert.deepEqual(animationAttributes, [
+    "https://example.com/animations/intro.json",
+    "https://example.com/assets/pulse.webp"
+  ]);
   const svg = extractResourceReferences(
     '<svg><image href="../img/illustration.png" /></svg>',
     "image/svg+xml",
@@ -1601,7 +1885,16 @@ test("Cloudflare RUM endpoint is narrowly classified as non-asset telemetry", ()
   assert.equal(isCloudflareRumTelemetryUrl("https://www.siman.li/cdn-cgi/rum-data"), false);
 });
 
-test("failed asset responses preserve URL type and use an origin-only referrer", () => {
+test("asset responses preserve URL type when an image URL returns an HTML fallback", () => {
+  assert.deepEqual(
+    identifyAssetResponse("https://example.com/Photo.jpg", "text/html", 200),
+    {
+      category: "image",
+      filename: "Photo.jpg",
+      extension: "jpg",
+      mimeType: "text/html"
+    }
+  );
   assert.deepEqual(
     identifyAssetResponse("https://example.com/assets/background.png", "text/html", 404),
     {
@@ -1615,6 +1908,21 @@ test("failed asset responses preserve URL type and use an origin-only referrer",
     referer: "https://example.com/"
   });
   assert.deepEqual(createAssetRequestHeaders("invalid-url"), {});
+});
+
+test("classifies authentication failures separately from unavailable upstream assets", () => {
+  assert.deepEqual(classifyAssetHttpFailure(401), {
+    downloadStatus: "blocked",
+    errorMessage: "AUTH_REQUIRED_HTTP_401"
+  });
+  assert.deepEqual(classifyAssetHttpFailure(403), {
+    downloadStatus: "blocked",
+    errorMessage: "ACCESS_DENIED_HTTP_403"
+  });
+  assert.deepEqual(classifyAssetHttpFailure(503), {
+    downloadStatus: "failed",
+    errorMessage: "HTTP_503"
+  });
 });
 
 test("a redirected depth-zero page is archived as the root homepage", async () => {

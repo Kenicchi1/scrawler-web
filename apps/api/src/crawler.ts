@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import { chromium, type Browser, type Page } from "playwright";
 import { initSync as initializeModuleLexer, parse as parseModule } from "es-module-lexer";
 import { parse as parseHtml, type DefaultTreeAdapterMap } from "parse5";
-import type { CrawlAsset } from "@extractor/shared";
+import type { CrawlAsset, CrawlReadinessOptions } from "@extractor/shared";
 import type { Database } from "./database.js";
 import { config } from "./config.js";
 import { assertPublicHttpUrl } from "./url-safety.js";
@@ -58,16 +58,25 @@ export interface ResourceDiscovery {
   originalReferences: string[];
 }
 
-export function identifyAssetResponse(url: string, contentType: string | null, status: number) {
+export function identifyAssetResponse(url: string, contentType: string | null, _status: number) {
   const responseAsset = identifyAsset(url, contentType ?? "");
-  if (status < 400 || responseAsset.category !== "unknown") return responseAsset;
   const urlAsset = identifyAsset(url);
+  if (responseAsset.category !== "unknown" || urlAsset.category === "unknown") return responseAsset;
   return {
     ...responseAsset,
     category: urlAsset.category,
     filename: urlAsset.filename ?? responseAsset.filename,
     extension: urlAsset.extension ?? responseAsset.extension
   };
+}
+
+export function classifyAssetHttpFailure(status: number): {
+  downloadStatus: "failed" | "blocked";
+  errorMessage: string;
+} {
+  if (status === 401) return { downloadStatus: "blocked", errorMessage: "AUTH_REQUIRED_HTTP_401" };
+  if (status === 403) return { downloadStatus: "blocked", errorMessage: "ACCESS_DENIED_HTTP_403" };
+  return { downloadStatus: "failed", errorMessage: `HTTP_${status}` };
 }
 
 export function createAssetRequestHeaders(referrerUrl: string | null | undefined): Record<string, string> {
@@ -330,6 +339,22 @@ export function extractHtmlResourceReferences(html: string, baseUrl: string): st
   const documentBase = findBaseUrl(document) ?? baseUrl;
   const references = new Set<string>();
   const srcsetAttributes = new Set(["srcset", "imagesrcset", "data-srcset", "data-lazy-srcset"]);
+  const animationAttributes = new Set([
+    "data-animation", "data-animation-src", "data-animation-url", "data-animation-path",
+    "data-lottie", "data-lottie-src", "data-lottie-url", "data-lottie-path",
+    "data-anim", "data-anim-src", "data-anim-url", "data-anim-path"
+  ]);
+  const addAnimationReference = (value: string) => {
+    const reference = value.trim();
+    if (!reference) return;
+    if (reference.startsWith("{") || reference.startsWith("[")) {
+      for (const url of extractResourceReferences(reference, "application/json", documentBase)) {
+        references.add(url);
+      }
+    } else if (/^(?:https?:)?\/\/|^\/|^\.\.?\/|^[\w.-]+\/[\w./-]+(?:[?#]|$)|\.(?:json|lottie|gif|apng|webp|avif|svgz?|mp4|webm|m3u8)(?:[?#]|$)/i.test(reference)) {
+      add(reference, documentBase, references);
+    }
+  };
   const resourceAttributes = new Set([
     "src", "poster", "xlink:href", "data-src", "data-lazy-src", "data-original",
     "data-original-src", "data-background", "data-bg", "data-poster", "background"
@@ -349,6 +374,8 @@ export function extractHtmlResourceReferences(html: string, baseUrl: string): st
           }
         } else if (resourceAttributes.has(name)) {
           add(value, documentBase, references);
+        } else if (animationAttributes.has(name)) {
+          addAnimationReference(value);
         } else if (name === "href" && (
           node.tagName === "use" || node.tagName === "image" ||
           node.tagName === "link" && (attributes.get("rel") ?? "").toLowerCase().split(/\s+/).some((rel) => linkRelations.has(rel))
@@ -470,6 +497,20 @@ export function extractResourceReferences(body: string, contentType: string, bas
 
   if (type === "application/json" || type.endsWith("+json") || /\.json(?:$|[?#])/i.test(baseUrl)) {
     for (const match of body.matchAll(JSON_RESOURCE_KEY_PATTERN)) add(match[1]);
+    try {
+      const parsed: unknown = JSON.parse(body);
+      if (parsed && typeof parsed === "object" && "assets" in parsed && Array.isArray(parsed.assets)) {
+        for (const asset of parsed.assets) {
+          if (!asset || typeof asset !== "object" || !("p" in asset) || typeof asset.p !== "string") continue;
+          const folder = "u" in asset && typeof asset.u === "string" && asset.u
+            ? new URL(asset.u, baseUrl).toString()
+            : baseUrl;
+          add(asset.p, folder);
+        }
+      }
+    } catch {
+      // Non-JSON payloads with a JSON-like content type still get reference scanning above.
+    }
   }
 
   if (type === "image/svg+xml" || /\.svgz?(?:$|[?#])/i.test(baseUrl)) {
@@ -520,7 +561,15 @@ export class Crawler {
     return undefined;
   }
 
-  async run(database: Database, projectId: string, runId: string, targetUrl: string, maxPages: number, maxDepth: number): Promise<void> {
+  async run(
+    database: Database,
+    projectId: string,
+    runId: string,
+    targetUrl: string,
+    maxPages: number,
+    maxDepth: number,
+    readiness: CrawlReadinessOptions = { waitMode: "balanced" }
+  ): Promise<void> {
     fs.mkdirSync(config.artifactsPath, { recursive: true });
     database.updateCrawlRun(runId, { status: "running", startedAt: new Date().toISOString(), error: null });
 
@@ -655,11 +704,11 @@ export class Crawler {
             waitUntil: "commit",
             timeout: config.crawlerTimeoutMs
           });
+          const readinessWarnings = await this.waitForPageSettle(page, readiness);
           const finalTarget = await assertPublicHttpUrl(page.url());
           if (finalTarget.origin !== origin) throw new Error("CROSS_ORIGIN_PAGE_REDIRECT_BLOCKED");
           const pageUrl = finalTarget.toString();
           const pageKey = crawlPageKey(pageUrl);
-          await this.waitForPageSettle(page);
           const explorationStartedAt = Date.now();
           const scrollResult = await this.scrollForLazyResources(page);
           await this.waitForOptionalLoadState(page, "networkidle", 2_500);
@@ -735,6 +784,13 @@ export class Crawler {
                   }
                 });
               }),
+            animations: Array.from(document.querySelectorAll<Element>(
+              "[data-animation], [data-animation-src], [data-animation-url], [data-animation-path], [data-lottie], [data-lottie-src], [data-lottie-url], [data-lottie-path], [data-anim], [data-anim-src], [data-anim-url], [data-anim-path]"
+            )).flatMap((element) => [
+              "data-animation", "data-animation-src", "data-animation-url", "data-animation-path",
+              "data-lottie", "data-lottie-src", "data-lottie-url", "data-lottie-path",
+              "data-anim", "data-anim-src", "data-anim-url", "data-anim-path"
+            ].map((attribute) => element.getAttribute(attribute)).filter((value): value is string => Boolean(value))),
             media: Array.from(document.querySelectorAll<HTMLMediaElement | HTMLSourceElement | HTMLTrackElement>(
               "video[src], audio[src], video[poster], source[src], track[src]"
             ))
@@ -817,6 +873,7 @@ export class Crawler {
             ...resourceUrls.preloads.map((url) => ({ url, discoveryMethod: "rendered-preload" })),
             ...resourceUrls.scripts.map((url) => ({ url, discoveryMethod: "rendered-script" })),
             ...resourceUrls.media.map((url) => ({ url, discoveryMethod: "rendered-media" })),
+            ...resourceUrls.animations.map((url) => ({ url, discoveryMethod: "rendered-animation-reference" })),
             ...resourceUrls.svgReferences.map((url) => ({ url, discoveryMethod: "rendered-svg" })),
             ...resourceUrls.assets.map((url) => ({ url, discoveryMethod: "rendered-dom" })),
             ...resourceUrls.otherLinks.map((url) => ({ url, discoveryMethod: "rendered-link" })),
@@ -890,6 +947,7 @@ export class Crawler {
             crawlError: null,
             inaccessibleStylesheets: cssom.inaccessible,
             discoveryLimitsReached: [
+              ...readinessWarnings,
               ...(assetDiscoveryLimitReached || downloaded.limitReached ? ["asset-discovery-limit"] : []),
               ...(scrollResult.limitReached ? ["scroll-step-limit"] : []),
               ...(scrollResult.timeLimitReached ? ["scroll-time-limit"] : []),
@@ -1015,32 +1073,133 @@ export class Crawler {
     return disallows.some((rule) => pathname.startsWith(rule));
   }
 
-  private async waitForPageSettle(page: Page): Promise<void> {
+  private async waitForPageSettle(page: Page, options: CrawlReadinessOptions): Promise<string[]> {
     await this.waitForOptionalLoadState(page, "load", LOAD_STATE_TIMEOUT_MS);
     await this.waitForOptionalLoadState(page, "networkidle", LOAD_STATE_TIMEOUT_MS);
+    const warnings: string[] = [];
+    const selectors = await page.evaluate(({ readySelector, loadingSelector }) => {
+      const selectorValidity = [readySelector, loadingSelector].map((selector) => {
+        if (!selector) return true;
+        try {
+          document.querySelector(selector);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      const stateWindow = window as Window & {
+        __scrawlerLastMutationAt?: number;
+        __scrawlerReadinessObserver?: MutationObserver;
+      };
+      stateWindow.__scrawlerReadinessObserver?.disconnect();
+      stateWindow.__scrawlerLastMutationAt = performance.now();
+      if (document.documentElement) {
+        const observer = new MutationObserver(() => {
+          stateWindow.__scrawlerLastMutationAt = performance.now();
+        });
+        observer.observe(document.documentElement, {
+          subtree: true,
+          childList: true,
+          characterData: true,
+          attributes: true,
+          attributeFilter: ["class", "style", "hidden", "aria-busy"]
+        });
+        stateWindow.__scrawlerReadinessObserver = observer;
+      }
+      return {
+        readySelectorValid: selectorValidity[0]!,
+        loadingSelectorValid: selectorValidity[1]!
+      };
+    }, options);
+    if (!selectors.readySelectorValid) warnings.push("ready-selector-invalid");
+    if (!selectors.loadingSelectorValid) warnings.push("loading-selector-invalid");
+    const readySelector = selectors.readySelectorValid ? options.readySelector : undefined;
+    const loadingSelector = selectors.loadingSelectorValid ? options.loadingSelector : undefined;
+    const timeout = options.waitMode === "patient" ? 45_000 : LOADER_SETTLE_TIMEOUT_MS;
+    const stableForMs = options.waitMode === "patient" ? 2_000 : 1_000;
     try {
-      await page.waitForFunction(() => {
-        const selectors = [
+      await page.waitForFunction(({ readySelector: requiredSelector, loadingSelector: customLoadingSelector, stableFor }) => {
+        const defaultLoadingSelectors = [
           "[id*='loader' i]",
           "[class*='loader' i]",
           "[id*='loading' i]",
           "[class*='loading' i]",
           "[role='status']",
           "[role='progressbar']"
-        ].join(",");
-        return !Array.from(document.querySelectorAll<HTMLElement>(selectors)).some((element) => {
-          if (element.getAttribute("role") === "status" && !/\b(loading|starting|preparing)\b/i.test(element.textContent ?? "")) {
-            return false;
-          }
-          const style = window.getComputedStyle(element);
-          const bounds = element.getBoundingClientRect();
-          return style.display !== "none" && style.visibility !== "hidden" &&
-            Number(style.opacity) > 0 && bounds.width > 0 && bounds.height > 0;
-        });
-      }, undefined, { timeout: LOADER_SETTLE_TIMEOUT_MS });
+        ];
+        const stateWindow = window as Window & { __scrawlerLastMutationAt?: number };
+        const loadingSelectors = customLoadingSelector
+          ? [...defaultLoadingSelectors, customLoadingSelector]
+          : defaultLoadingSelectors;
+        const loadingVisible = loadingSelectors.some((selector) =>
+          Array.from(document.querySelectorAll<HTMLElement>(selector)).some((element) => {
+            if (element.getAttribute("role") === "status" && !/\b(loading|starting|preparing)\b/i.test(element.textContent ?? "")) {
+              return false;
+            }
+            const style = window.getComputedStyle(element);
+            const bounds = element.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" &&
+              Number(style.opacity) > 0 && bounds.width > 0 && bounds.height > 0;
+          })
+        );
+        const requiredContentVisible = !requiredSelector ||
+          Array.from(document.querySelectorAll(requiredSelector)).some((element) => {
+            const style = window.getComputedStyle(element);
+            const bounds = element.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" &&
+              Number(style.opacity) > 0 && bounds.width > 0 && bounds.height > 0;
+          });
+        const lastMutationAt = stateWindow.__scrawlerLastMutationAt ?? performance.now();
+        return document.readyState !== "loading" && !loadingVisible && requiredContentVisible &&
+          performance.now() - lastMutationAt >= stableFor;
+      }, { readySelector, loadingSelector, stableFor: stableForMs }, { timeout });
     } catch (error) {
       if (!(error instanceof Error) || error.name !== "TimeoutError") throw error;
+      warnings.push("page-readiness-timeout");
+      const blockers = await page.evaluate(({ readySelector: requiredSelector, loadingSelector: customLoadingSelector }) => {
+        const defaultLoadingSelectors = [
+          "[id*='loader' i]",
+          "[class*='loader' i]",
+          "[id*='loading' i]",
+          "[class*='loading' i]",
+          "[role='status']",
+          "[role='progressbar']"
+        ];
+        const loadingSelectors = customLoadingSelector
+          ? [...defaultLoadingSelectors, customLoadingSelector]
+          : defaultLoadingSelectors;
+        const loadingVisible = loadingSelectors.some((selector) =>
+          Array.from(document.querySelectorAll<HTMLElement>(selector)).some((element) => {
+            if (element.getAttribute("role") === "status" && !/\b(loading|starting|preparing)\b/i.test(element.textContent ?? "")) {
+              return false;
+            }
+            const style = window.getComputedStyle(element);
+            const bounds = element.getBoundingClientRect();
+            return style.display !== "none" && style.visibility !== "hidden" &&
+              Number(style.opacity) > 0 && bounds.width > 0 && bounds.height > 0;
+          })
+        );
+        return {
+          loadingVisible,
+          readySelectorMissing: Boolean(requiredSelector) &&
+            !Array.from(document.querySelectorAll(requiredSelector!)).some((element) => {
+              const style = window.getComputedStyle(element);
+              const bounds = element.getBoundingClientRect();
+              return style.display !== "none" && style.visibility !== "hidden" &&
+                Number(style.opacity) > 0 && bounds.width > 0 && bounds.height > 0;
+            })
+        };
+      }, { readySelector, loadingSelector });
+      if (blockers.loadingVisible) warnings.push("loading-indicator-still-visible");
+      if (blockers.readySelectorMissing) warnings.push("ready-selector-not-found");
+    } finally {
+      await page.evaluate(() => {
+        const stateWindow = window as Window & { __scrawlerReadinessObserver?: MutationObserver };
+        stateWindow.__scrawlerReadinessObserver?.disconnect();
+        delete stateWindow.__scrawlerReadinessObserver;
+      });
     }
+    return warnings;
   }
 
   private async waitForOptionalLoadState(page: Page, state: "load" | "networkidle", timeout: number): Promise<void> {
@@ -1330,8 +1489,9 @@ export class Crawler {
           }) ?? asset;
           if (!response.ok) {
             await response.body?.cancel();
-            terminalStatus = "failed";
-            terminalMessage = `HTTP_${response.status}`;
+            const failure = classifyAssetHttpFailure(response.status);
+            terminalStatus = failure.downloadStatus;
+            terminalMessage = failure.errorMessage;
             if (attempt < config.crawlerAssetRetries && (response.status === 408 || response.status === 429 || response.status >= 500)) {
               await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
               continue;
@@ -1344,10 +1504,13 @@ export class Crawler {
             terminalMessage = "PARTIAL_ASSET_RESPONSE";
             break;
           }
-          if (!isSupportedAsset(metadata.category)) {
+          const htmlResponse = metadata.mimeType === "text/html" || metadata.mimeType === "application/xhtml+xml";
+          if (htmlResponse || !isSupportedAsset(metadata.category)) {
             await response.body?.cancel();
             terminalStatus = "skipped";
-            terminalMessage = "UNSUPPORTED_RESOURCE_TYPE";
+            terminalMessage = htmlResponse
+              ? "NON_ASSET_HTML_RESPONSE"
+              : "UNSUPPORTED_RESOURCE_TYPE";
             database.updateCrawlAsset(asset.id, {
               mimeType: metadata.mimeType,
               errorMessage: terminalMessage,
@@ -1449,7 +1612,8 @@ export class Crawler {
 
           const extension = metadata.extension ?? "";
           const isTextResource = metadata.category === "stylesheet" || metadata.category === "script" ||
-            metadata.category === "data" || (metadata.category === "image" && metadata.mimeType === "image/svg+xml") ||
+            metadata.category === "data" && extension !== "lottie" ||
+            (metadata.category === "image" && metadata.mimeType === "image/svg+xml") ||
             ["m3u8", "mpd"].includes(extension);
           if (isTextResource && bytesReceived <= MAX_INLINE_TEXT_ASSET_BYTES) {
             const nestedMethod = metadata.category === "stylesheet"

@@ -4,6 +4,7 @@ import { ChevronDown, ChevronRight, Download, Globe2, Play, Square, Trash2, Wren
 import type {
   AnalysisReport,
   CrawledPage,
+  CrawlWaitMode,
   CrawlRun,
   Project,
   ReconstructionRun,
@@ -75,6 +76,9 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
 
   const [maxPages, setMaxPages] = useState(10);
   const [maxDepth, setMaxDepth] = useState(1);
+  const [waitMode, setWaitMode] = useState<CrawlWaitMode>("balanced");
+  const [readySelector, setReadySelector] = useState("");
+  const [loadingSelector, setLoadingSelector] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [downloadingArchive, setDownloadingArchive] = useState(false);
@@ -159,7 +163,11 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
     if (!id) return;
     setError("");
     try {
-      const newRun = await startCrawl(id, maxPages, maxDepth);
+      const newRun = await startCrawl(id, maxPages, maxDepth, {
+        waitMode,
+        ...(readySelector.trim() ? { readySelector: readySelector.trim() } : {}),
+        ...(loadingSelector.trim() ? { loadingSelector: loadingSelector.trim() } : {})
+      });
       pushToast("Crawl started.", "success");
       await refresh(newRun.id);
       setTab("crawl");
@@ -391,6 +399,13 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
                 <span>Maximum depth</span>
                 <input type="number" min={0} max={3} value={maxDepth} onChange={(event) => setMaxDepth(Number(event.target.value))} />
               </label>
+              <label>
+                <span>Page wait</span>
+                <select value={waitMode} onChange={(event) => setWaitMode(event.target.value === "patient" ? "patient" : "balanced")}>
+                  <option value="balanced">Balanced</option>
+                  <option value="patient">Patient (45s settle)</option>
+                </select>
+              </label>
               <button
                 type="button"
                 className="primary-button"
@@ -401,6 +416,20 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
                 <span>Start crawl</span>
               </button>
             </div>
+            <details className="readiness-options">
+              <summary>Advanced page readiness selectors</summary>
+              <div className="readiness-selector-grid">
+                <label>
+                  <span>Ready CSS selector (optional)</span>
+                  <input value={readySelector} maxLength={256} onChange={(event) => setReadySelector(event.target.value)} placeholder="main, #app, .homepage" />
+                </label>
+                <label>
+                  <span>Loading CSS selector (optional)</span>
+                  <input value={loadingSelector} maxLength={256} onChange={(event) => setLoadingSelector(event.target.value)} placeholder=".loading, [aria-busy='true']" />
+                </label>
+              </div>
+              <small>Wait until the ready element is visible and the loading element is gone. Built-in loader detection always runs.</small>
+            </details>
           </section>
         </div>
       )}
@@ -417,6 +446,13 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
                 <span>Maximum depth</span>
                 <input type="number" min={0} max={3} value={maxDepth} onChange={(event) => setMaxDepth(Number(event.target.value))} />
               </label>
+              <label>
+                <span>Page wait</span>
+                <select value={waitMode} onChange={(event) => setWaitMode(event.target.value === "patient" ? "patient" : "balanced")}>
+                  <option value="balanced">Balanced</option>
+                  <option value="patient">Patient (45s settle)</option>
+                </select>
+              </label>
               <button
                 type="button"
                 className="primary-button"
@@ -427,6 +463,20 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
                 <span>Start crawl</span>
               </button>
             </div>
+            <details className="readiness-options">
+              <summary>Advanced page readiness selectors</summary>
+              <div className="readiness-selector-grid">
+                <label>
+                  <span>Ready CSS selector (optional)</span>
+                  <input value={readySelector} maxLength={256} onChange={(event) => setReadySelector(event.target.value)} placeholder="main, #app, .homepage" />
+                </label>
+                <label>
+                  <span>Loading CSS selector (optional)</span>
+                  <input value={loadingSelector} maxLength={256} onChange={(event) => setLoadingSelector(event.target.value)} placeholder=".loading, [aria-busy='true']" />
+                </label>
+              </div>
+              <small>Wait until the ready element is visible and the loading element is gone. Built-in loader detection always runs.</small>
+            </details>
           </section>
 
           <div className="crawl-grid">

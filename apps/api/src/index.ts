@@ -9,6 +9,7 @@ import type {
   CrawlAsset,
   CrawlAssetListResult,
   CrawlAssetSortField,
+  CrawlReadinessOptions,
   CrawlStructureFile,
   SortDirection
 } from "@extractor/shared";
@@ -545,12 +546,31 @@ export function buildServer(database = new Database(config.databasePath), artifa
     return { deleted: true, cleanupWarnings: [...new Set(cleanupWarnings)] };
   });
 
-  app.post<{ Params: { id: string }; Body: { maxPages?: number; maxDepth?: number } }>(
+  app.post<{
+    Params: { id: string };
+    Body: { maxPages?: number; maxDepth?: number; waitMode?: string; readySelector?: string; loadingSelector?: string };
+  }>(
     "/api/projects/:id/crawl",
     async (request, reply) => {
       const project = database.getProject(request.params.id);
       if (!project) {
         return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Project not found" } });
+      }
+      const waitMode = request.body?.waitMode ?? "balanced";
+      if (waitMode !== "balanced" && waitMode !== "patient") {
+        return reply.code(400).send({ error: { code: "INVALID_WAIT_MODE", message: "Wait mode must be balanced or patient" } });
+      }
+      const normalizeSelector = (value: unknown): string | undefined | null => {
+        if (value === undefined) return undefined;
+        if (typeof value !== "string" || value.trim().length === 0 || value.length > 256) return null;
+        return value.trim();
+      };
+      const readySelector = normalizeSelector(request.body?.readySelector);
+      const loadingSelector = normalizeSelector(request.body?.loadingSelector);
+      if (readySelector === null || loadingSelector === null) {
+        return reply.code(400).send({
+          error: { code: "INVALID_READINESS_SELECTOR", message: "Readiness selectors must be non-empty CSS selectors of 256 characters or fewer" }
+        });
       }
       try {
         await assertPublicHttpUrl(project.targetUrl);
@@ -561,7 +581,12 @@ export function buildServer(database = new Database(config.databasePath), artifa
       const maxPages = Math.min(Math.max(Number(request.body?.maxPages ?? 10), 1), 25);
       const maxDepth = Math.min(Math.max(Number(request.body?.maxDepth ?? 1), 0), 3);
       const run = database.createCrawlRun(project.id, maxPages, maxDepth);
-      void crawler.run(database, project.id, run.id, project.targetUrl, maxPages, maxDepth);
+      const readiness: CrawlReadinessOptions = {
+        waitMode,
+        ...(readySelector ? { readySelector } : {}),
+        ...(loadingSelector ? { loadingSelector } : {})
+      };
+      void crawler.run(database, project.id, run.id, project.targetUrl, maxPages, maxDepth, readiness);
       return reply.code(202).send({ run });
     }
   );
