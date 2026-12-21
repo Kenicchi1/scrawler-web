@@ -103,6 +103,7 @@ export interface CrawlAsset {
   browserMimeType: string | null;
   browserContentLength: number | null;
   browserError: string | null;
+  captureSource: "browser" | "direct" | "existing" | null;
   sizeBytes: number | null;
   width: number | null;
   height: number | null;

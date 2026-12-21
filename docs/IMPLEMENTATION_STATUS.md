@@ -6,6 +6,8 @@ The project-detail workspace now includes a searchable, paginated Structure tab 
 
 Existing Playwright crawling, SQLite data, asset inventory/reporting, ZIP export, analysis, reconstruction, Studio, local Git, and optional AI configuration are retained.
 
+Successful Playwright GET/HEAD response bodies are now bounded and reusable in the asset pipeline. Browser capture avoids unnecessary repeat downloads and preserves browser status/MIME separately from direct download status. HTML fallbacks for asset-looking URLs are classified as non-asset diagnostics. Retry handling honors Retry-After seconds and dates, uses bounded exponential jitter, and reports additional attempts separately from initial attempts.
+
 ## Capability status
 
 - **Crawl and asset extraction:** Playwright remains the active crawler. Discovery is multi-source and bounded; URL, redirect, timeout, retry, byte, and cancellation controls are enforced. Completeness is not guaranteed.

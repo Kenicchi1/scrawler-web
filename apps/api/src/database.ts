@@ -215,6 +215,7 @@ export class Database {
       browser_mime_type: "TEXT",
       browser_content_length: "INTEGER",
       browser_error: "TEXT",
+      capture_source: "TEXT",
       downloaded_at: "TEXT",
       source_stylesheets: "TEXT NOT NULL DEFAULT '[]'",
       original_references: "TEXT NOT NULL DEFAULT '[]'"
@@ -449,6 +450,7 @@ export class Database {
       browserMimeType: null,
       browserContentLength: null,
       browserError: null,
+      captureSource: null,
       sizeBytes: null,
       width: null,
       height: null,
@@ -499,6 +501,7 @@ export class Database {
   updateCrawlAsset(id: string, values: Partial<Pick<CrawlAsset,
     "finalUrl" | "filename" | "extension" | "category" | "mimeType" | "httpStatus" | "contentEncoding" |
     "requestMethod" | "resourceType" | "initiatorType" | "referrerUrl" | "browserStatus" | "browserMimeType" | "browserContentLength" | "browserError" |
+    "captureSource" |
     "discoveryMethods" | "sourceStylesheets" | "originalReferences" | "sizeBytes" | "width" | "height" |
     "lastAttemptedAt" | "downloadedAt" | "retryCount" | "downloadStatus" | "archivePath" | "storagePath" | "sha256" | "duplicateOfId" | "errorMessage"
   >>): CrawlAsset | undefined {
@@ -506,11 +509,11 @@ export class Database {
     if (!existing) return undefined;
     const next = { ...existing, ...values };
     this.db.prepare(
-      "UPDATE crawl_assets SET final_url = ?, filename = ?, extension = ?, category = ?, mime_type = ?, http_status = ?, content_encoding = ?, request_method = ?, resource_type = ?, initiator_type = ?, referrer_url = ?, browser_status = ?, browser_mime_type = ?, browser_content_length = ?, browser_error = ?, discovery_methods = ?, source_stylesheets = ?, original_references = ?, size_bytes = ?, width = ?, height = ?, last_attempted_at = ?, downloaded_at = ?, retry_count = ?, download_status = ?, archive_path = ?, storage_path = ?, sha256 = ?, duplicate_of_id = ?, error_message = ? WHERE id = ?"
+      "UPDATE crawl_assets SET final_url = ?, filename = ?, extension = ?, category = ?, mime_type = ?, http_status = ?, content_encoding = ?, request_method = ?, resource_type = ?, initiator_type = ?, referrer_url = ?, browser_status = ?, browser_mime_type = ?, browser_content_length = ?, browser_error = ?, capture_source = ?, discovery_methods = ?, source_stylesheets = ?, original_references = ?, size_bytes = ?, width = ?, height = ?, last_attempted_at = ?, downloaded_at = ?, retry_count = ?, download_status = ?, archive_path = ?, storage_path = ?, sha256 = ?, duplicate_of_id = ?, error_message = ? WHERE id = ?"
     ).run(
       next.finalUrl, next.filename, next.extension, next.category, next.mimeType, next.httpStatus, next.contentEncoding,
       next.requestMethod, next.resourceType, next.initiatorType, next.referrerUrl, next.browserStatus, next.browserMimeType,
-      next.browserContentLength, next.browserError, JSON.stringify(next.discoveryMethods), JSON.stringify(next.sourceStylesheets),
+      next.browserContentLength, next.browserError, next.captureSource, JSON.stringify(next.discoveryMethods), JSON.stringify(next.sourceStylesheets),
       JSON.stringify(next.originalReferences), next.sizeBytes, next.width, next.height,
       next.lastAttemptedAt, next.downloadedAt, next.retryCount, next.downloadStatus,
       next.archivePath, next.storagePath, next.sha256, next.duplicateOfId, next.errorMessage, id
@@ -829,6 +832,7 @@ export class Database {
       browserMimeType: row.browser_mime_type == null ? null : String(row.browser_mime_type),
       browserContentLength: row.browser_content_length == null ? null : Number(row.browser_content_length),
       browserError: row.browser_error == null ? null : String(row.browser_error),
+      captureSource: row.capture_source == null ? null : row.capture_source as CrawlAsset["captureSource"],
       sizeBytes: row.size_bytes == null ? null : Number(row.size_bytes),
       width: row.width == null ? null : Number(row.width),
       height: row.height == null ? null : Number(row.height),

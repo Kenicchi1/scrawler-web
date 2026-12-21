@@ -29,6 +29,8 @@ Errors use a JSON envelope:
 
 ## Crawl and assets
 
+Asset records separate browser status/MIME/content length from independent HTTP status and stored-content status. Successful eligible browser GET/HEAD bodies are represented with `captureSource: "browser"`; independent downloads use `"direct"` and copied existing files use `"existing"`. Asset errors such as `NON_ASSET_HTML_RESPONSE`, `HTTP_406`, `HTTP_503`, and byte-limit diagnostics remain persisted rather than hidden.
+
 - `POST /api/projects/:id/crawl` — start a crawl. Body accepts `maxPages` and `maxDepth`; defaults are 10 pages and depth 1, bounded by server configuration.
 - `GET /api/projects/:id/crawl-runs` — list project runs.
 - `GET /api/crawl-runs/:id` — get run state and progress.

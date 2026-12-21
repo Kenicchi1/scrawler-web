@@ -17,6 +17,7 @@
 - The ZIP manifest reports structural offline-readiness checks for the start page, captured HTML, and mapped critical assets. It does not execute the archive in a browser or verify runtime JavaScript/API behavior.
 - JavaScript assets that cannot be parsed for module rewriting use conservative known-asset path rewriting and are listed in `javascriptRewriteWarnings`; these warnings make the structural readiness result false.
 - Image-like URLs that return HTML are skipped rather than saved as broken image files; references to unavailable captured assets are omitted from exported HTML/CSS. HTTP 401/403 API responses remain blocked, and upstream 5xx responses can remain failed after retries.
+- Successful browser responses are reused only for eligible GET/HEAD observations and bounded by per-resource and crawl byte limits. If Playwright does not expose a reusable body, or cancellation/size/content validation fails, direct download remains the fallback.
 - ZIP pages retain URL-shaped paths and the root `index.html` is the crawl's starting page, including after redirect. Serve the extracted folder over HTTP rather than `file://`.
 
 ## UI and workflow

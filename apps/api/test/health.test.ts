@@ -36,7 +36,7 @@ import {
   sha256File,
   validateAssetContent
 } from "../src/asset-intelligence.js";
-import { fetchPublicHttp, fetchPublicHttpWithRedirects, fetchPublicHttpWithRetries, requestPinnedPublicHttp } from "../src/public-http.js";
+import { fetchPublicHttp, fetchPublicHttpWithRedirects, fetchPublicHttpWithRetries, getPublicHttpRetryDelay, requestPinnedPublicHttp } from "../src/public-http.js";
 import { isPrivateIp, resolvePublicHttpUrl } from "../src/url-safety.js";
 import { createHash } from "node:crypto";
 
@@ -71,7 +71,7 @@ test("persists crawl errors on failed pages", () => {
     depth: 1,
     htmlBytes: 0,
     screenshotPath: null,
-    domSnapshotPath: htmlPath,
+    domSnapshotPath: null,
     stylesheetUrls: [],
     scriptUrls: [],
     assetUrls: [],
@@ -753,7 +753,7 @@ test("public HTTP retries transient fixture failures and does not retry POST", a
       resolveFixture
     );
     assert.equal(delayedResponse.status, 429);
-    assert.equal(longRetryRequests, 1);
+    assert.equal(longRetryRequests, 4);
 
     const missingResponse = await fetchPublicHttpWithRetries(
       `http://fixture.example:${port}/missing.css`,
@@ -1910,6 +1910,15 @@ test("asset responses preserve URL type when an image URL returns an HTML fallba
   assert.deepEqual(createAssetRequestHeaders("invalid-url"), {});
 });
 
+test("retry delay supports Retry-After seconds and HTTP dates with a maximum", () => {
+  const secondsResponse = new Response(null, { status: 503, headers: { "retry-after": "2" } });
+  assert.equal(getPublicHttpRetryDelay(secondsResponse, 0), 2000);
+  const future = new Date(Date.now() + 60_000).toUTCString();
+  const dateResponse = new Response(null, { status: 429, headers: { "retry-after": future } });
+  assert.ok(getPublicHttpRetryDelay(dateResponse, 0) >= 0);
+  assert.ok(getPublicHttpRetryDelay(dateResponse, 0) <= 30_000);
+});
+
 test("classifies authentication failures separately from unavailable upstream assets", () => {
   assert.deepEqual(classifyAssetHttpFailure(401), {
     downloadStatus: "blocked",
@@ -1922,6 +1931,10 @@ test("classifies authentication failures separately from unavailable upstream as
   assert.deepEqual(classifyAssetHttpFailure(503), {
     downloadStatus: "failed",
     errorMessage: "HTTP_503"
+  });
+  assert.deepEqual(classifyAssetHttpFailure(406), {
+    downloadStatus: "failed",
+    errorMessage: "HTTP_406"
   });
 });
 

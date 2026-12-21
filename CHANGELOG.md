@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added bounded reuse of successful Playwright response bodies for assets, including public JSON/XHR/fetch data and media, with browser/direct/existing provenance.
+- Improved HTTP status and MIME classification, HTML fallback diagnostics, retry reporting, and Retry-After/HTTP-date backoff handling.
+- Updated asset inventory to distinguish browser-captured, directly downloaded, and re-used stored resources.
+- Added controlled HTTP retry, 406, HTML fallback, and status-classification regression coverage.
 - Added project Structure browsing with a searchable, paginated inventory of captured pages, downloaded assets, and screenshots.
 - Added a sandboxed page preview that disables scripts and restricts resources to the selected crawl.
 - Added Prettier preview/apply workflows that preserve originals, create a complete separate formatted copy, and export it as a ZIP.

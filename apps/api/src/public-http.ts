@@ -35,20 +35,31 @@ class ResolvedPublicResponse extends Response {
 const retryableStatus = (status: number) =>
   status === 408 || status === 425 || status === 429 || (status >= 500 && status <= 599);
 const retryableErrorCodes = new Set(["ECONNRESET", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "ECONNREFUSED"]);
+export const PUBLIC_HTTP_MAX_RETRY_DELAY_MS = 30_000;
 
 function isRetryableRequestError(error: unknown): boolean {
   if (!error || typeof error !== "object" || !("code" in error)) return false;
   return typeof error.code === "string" && retryableErrorCodes.has(error.code);
 }
 
-function retryDelay(response: Response, attempt: number): number | null {
+export function getPublicHttpRetryDelay(response: Response | null, attempt: number): number {
+  if (!response) {
+    const exponential = 250 * 2 ** Math.max(0, attempt);
+    return Math.min(PUBLIC_HTTP_MAX_RETRY_DELAY_MS, exponential * (0.75 + Math.random() * 0.5));
+  }
   const retryAfter = response.headers.get("retry-after");
   if (retryAfter) {
-    const seconds = Number(retryAfter);
-    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter) - Date.now();
-    if (Number.isFinite(delay)) return delay > 2000 ? null : Math.max(0, delay);
+    const trimmed = retryAfter.trim();
+    const seconds = Number(trimmed);
+    const delay = /^\d+(?:\.\d+)?$/.test(trimmed)
+      ? seconds * 1000
+      : Date.parse(trimmed) - Date.now();
+    if (Number.isFinite(delay)) {
+      return Math.min(PUBLIC_HTTP_MAX_RETRY_DELAY_MS, Math.max(0, delay));
+    }
   }
-  return 250 * 2 ** attempt;
+  const exponential = 250 * 2 ** Math.max(0, attempt);
+  return Math.min(PUBLIC_HTTP_MAX_RETRY_DELAY_MS, exponential * (0.75 + Math.random() * 0.5));
 }
 
 function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
@@ -98,13 +109,12 @@ export async function fetchPublicHttpWithRetries(
       response = await request(resolution, options);
     } catch (error) {
       if (attempt >= retries || !isRetryableRequestError(error)) throw error;
-      await waitForRetry(250 * 2 ** attempt, options.signal);
+      await waitForRetry(getPublicHttpRetryDelay(null, attempt), options.signal);
       continue;
     }
 
     if (!retryableStatus(response.status) || attempt >= retries) return response;
-    const delay = retryDelay(response, attempt);
-    if (delay === null) return response;
+    const delay = getPublicHttpRetryDelay(response, attempt);
     await response.body?.cancel();
     await waitForRetry(delay, options.signal);
   }

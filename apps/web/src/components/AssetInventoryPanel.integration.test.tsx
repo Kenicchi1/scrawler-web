@@ -40,6 +40,7 @@ function asset(id: string, status: CrawlAssetSummary["downloadStatus"], category
     browserMimeType: null,
     browserContentLength: null,
     browserError: null,
+    captureSource: null,
     sizeBytes: status === "downloaded" ? 512 : null,
     width: status === "downloaded" && category === "image" ? 64 : null,
     height: status === "downloaded" && category === "image" ? 48 : null,

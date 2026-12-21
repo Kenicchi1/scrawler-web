@@ -705,6 +705,12 @@ export function AssetInventoryPanel({ runId, runStatus, pages }: AssetInventoryP
                   <dd>{selectedAsset.browserMimeType}</dd>
                 </div>
               )}
+              {selectedAsset.captureSource && (
+                <div>
+                  <dt>Capture source</dt>
+                  <dd>{selectedAsset.captureSource === "browser" ? "Browser response" : selectedAsset.captureSource === "direct" ? "Independent download" : "Existing stored asset"}</dd>
+                </div>
+              )}
               {selectedAsset.browserError && (
                 <div>
                   <dt>Browser request error</dt>

@@ -108,7 +108,7 @@ type ArchiveEntry = { filePath: string } | { data: Uint8Array };
 type ArchivedAsset = Pick<CrawlAsset,
   "id" | "url" | "canonicalUrl" | "finalUrl" | "filename" | "extension" | "category" | "mimeType" |
   "httpStatus" | "contentEncoding" | "requestMethod" | "resourceType" | "initiatorType" |
-  "browserStatus" | "browserMimeType" | "browserContentLength" | "sizeBytes" | "width" | "height" |
+  "browserStatus" | "browserMimeType" | "browserContentLength" | "captureSource" | "sizeBytes" | "width" | "height" |
   "sourcePages" | "sourceStylesheets" | "originalReferences" | "discoveryMethods" | "referenceCount" | "discoveredAt" | "lastAttemptedAt" |
   "retryCount" | "downloadStatus" | "sha256" | "duplicateOfId" | "errorMessage"
 > & {
@@ -586,6 +586,7 @@ export async function createCrawlArchive(
       browserStatus: asset.browserStatus,
       browserMimeType: asset.browserMimeType,
       browserContentLength: asset.browserContentLength,
+      captureSource: asset.captureSource,
       sizeBytes: asset.sizeBytes,
       width: asset.width,
       height: asset.height,
