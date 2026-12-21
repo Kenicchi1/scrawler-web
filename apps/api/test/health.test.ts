@@ -1468,6 +1468,8 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
       criticalResources: number;
       availableCriticalResources: number;
       unavailableCriticalResources: number;
+      structuralChecksPassed: boolean;
+      unavailableRuntimeAssetPaths: number;
       readyForLocalBrowsing: boolean;
       pageLimitReached: boolean;
       runtimeBehaviorTested: boolean;
@@ -1497,7 +1499,9 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
     criticalResources: 9,
     availableCriticalResources: 9,
     unavailableCriticalResources: 0,
-    readyForLocalBrowsing: true,
+    structuralChecksPassed: true,
+    unavailableRuntimeAssetPaths: 0,
+    readyForLocalBrowsing: false,
     pageLimitReached: true,
     runtimeBehaviorTested: false
   });
@@ -1525,7 +1529,8 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   assert.equal(missingResource?.downloadStatus, "failed");
   const telemetryResource = manifest.pages[0]?.resources.find((resource) => resource.url === telemetryUrl);
   assert.equal(telemetryResource?.downloadStatus, "failed");
-  assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, true);
+  assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, false);
+  assert.equal(manifest.offlineReadiness.structuralChecksPassed, true);
   const archivedImage = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("hero.png"))?.path;
   assert.equal(archivedImage, "assets/example.com/images/hero.png");
   const archivedMedia = manifest.pages[0]?.resources.find((resource) => resource.path?.endsWith("theme.mp3"))?.path;
@@ -1574,10 +1579,15 @@ test("crawl archive captures static and dynamic relative module dependencies for
     for await (const chunk of stream) chunks.push(Buffer.from(chunk));
     const archive = unzipSync(Buffer.concat(chunks));
     const manifest = JSON.parse(strFromU8(archive["manifest.json"]!)) as {
-      offlineReadiness: { readyForLocalBrowsing: boolean; unavailableCriticalResources: number };
+      offlineReadiness: {
+        readyForLocalBrowsing: boolean;
+        structuralChecksPassed: boolean;
+        unavailableCriticalResources: number;
+      };
       javascriptRewriteWarnings: Array<{ reason: string }>;
     };
-    assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, true);
+    assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, false);
+    assert.equal(manifest.offlineReadiness.structuralChecksPassed, true);
     assert.equal(manifest.offlineReadiness.unavailableCriticalResources, 0);
     assert.deepEqual(manifest.javascriptRewriteWarnings, []);
     const entryArchivePath = "assets/example.com/assets/entry.js";
@@ -1608,6 +1618,227 @@ test("crawl archive captures static and dynamic relative module dependencies for
       assert.equal(response.status, 200);
     }
   } finally {
+    if (localServer?.listening) {
+      await new Promise<void>((resolve, reject) =>
+        localServer!.close((error) => error ? reject(error) : resolve())
+      );
+    }
+    database.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("crawl archive serves dynamically composed same-origin asset paths from the archive root", async (context) => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "extractor-runtime-assets-"));
+  const artifactsPath = path.join(directory, "artifacts");
+  fs.mkdirSync(artifactsPath, { recursive: true });
+  const database = new Database(path.join(directory, "test.db"));
+  const project = database.createProject({ name: "Runtime asset paths", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+  const pageUrl = "https://example.com/";
+  const stylesheetUrl = "https://example.com/styles/site.css";
+  const entryUrl = "https://example.com/scripts/entry.js";
+  const runtimeUrl = "https://example.com/scripts/runtime.js";
+  const sameOriginApiUrl = "https://example.com/api/data.json";
+  const apiUrl = "https://api.example.net/v1/data";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="green"/></svg>';
+  const capturedAssets = [
+    { url: stylesheetUrl, category: "stylesheet", body: '#styled { width: 8px; height: 8px; background-image: url("https://example.com/images/css.svg"); }' },
+    { url: entryUrl, category: "script", body: 'import { showImages } from "./runtime.js"; showImages(); window.sameOriginApiPath = "/api/data.json"; window.apiUrl = "https://api.example.net/v1/data";' },
+    { url: runtimeUrl, category: "script", body: 'export function showImages() { for (const name of ["generated-one.svg", "generated-two.svg"]) { const image = new Image(); image.src = "/uploads/" + name; document.body.append(image); } const icon = new Image(); icon.src = "/root-icon.svg"; document.body.append(icon); }' },
+    { url: "https://example.com/images/html.svg", category: "image", body: svg },
+    { url: "https://example.com/images/css.svg", category: "image", body: svg },
+    { url: "https://example.com/uploads/generated-one.svg", category: "image", body: svg },
+    { url: "https://example.com/uploads/generated-two.svg", category: "image", body: svg },
+    { url: "https://example.com/root-icon.svg", category: "image", body: svg },
+    { url: sameOriginApiUrl, category: "data", body: '{"status":"same-origin-captured"}' },
+    { url: apiUrl, category: "data", body: '{"status":"captured"}' },
+    { url: "https://example.com/images/duplicate.svg?variant=one", category: "image", body: svg },
+    { url: "https://example.com/images/duplicate.svg?variant=two", category: "image", body: svg },
+    { url: "https://example.com/index.html", category: "image", body: svg }
+  ] as const;
+  const assetUrls = capturedAssets.map((asset) => asset.url);
+
+  for (const asset of capturedAssets) {
+    const storedPath = crawlAssetPath(artifactsPath, run.id, crawlPageKey(pageUrl), asset.url);
+    fs.mkdirSync(path.dirname(storedPath), { recursive: true });
+    fs.writeFileSync(storedPath, asset.body);
+    const parsedUrl = new URL(asset.url);
+    const record = database.registerCrawlAsset({
+      projectId: project.id,
+      runId: run.id,
+      url: asset.url,
+      canonicalUrl: asset.url,
+      category: asset.category,
+      filename: path.basename(parsedUrl.pathname),
+      extension: path.extname(parsedUrl.pathname).slice(1) || null,
+      sourcePage: pageUrl,
+      discoveryMethod: "rendered-dom"
+    });
+    database.updateCrawlAsset(record.id, {
+      downloadStatus: "downloaded",
+      mimeType: asset.category === "stylesheet"
+        ? "text/css"
+        : asset.category === "script"
+          ? "text/javascript"
+          : asset.category === "data"
+            ? "application/json"
+            : "image/svg+xml",
+      sizeBytes: Buffer.byteLength(asset.body),
+      storagePath: path.relative(artifactsPath, storedPath).split(path.sep).join("/")
+    });
+  }
+
+  const htmlPath = crawlSourcePath(artifactsPath, run.id, crawlPageKey(pageUrl));
+  fs.writeFileSync(htmlPath, '<!doctype html><link rel="stylesheet" href="/styles/site.css"><div id="styled"></div><img id="html-image" src="/images/html.svg"><script type="module" src="/scripts/entry.js"></script>');
+  database.addCrawledPage({
+    runId: run.id,
+    url: pageUrl,
+    title: "Runtime asset paths",
+    statusCode: 200,
+    crawlError: null,
+    inaccessibleStylesheets: [],
+    discoveryLimitsReached: [],
+    interactionDiscoveryRan: false,
+    interactionCount: 0,
+    depth: 0,
+    htmlBytes: Buffer.byteLength(fs.readFileSync(htmlPath)),
+    screenshotPath: null,
+    domSnapshotPath: null,
+    stylesheetUrls: [stylesheetUrl],
+    scriptUrls: [entryUrl],
+    assetUrls,
+    extractedCss: [],
+    downloadedAssets: assetUrls.length,
+    crawledAt: new Date().toISOString()
+  });
+  database.updateCrawlRun(run.id, { status: "completed", completedAt: new Date().toISOString(), pagesCrawled: 1 });
+
+  let localServer: http.Server | null = null;
+  let browser: Awaited<ReturnType<typeof chromium.launch>> | null = null;
+  try {
+    const browserRoot = path.join(os.homedir(), "AppData", "Local", "ms-playwright");
+    const chromiumDirectories = fs.existsSync(browserRoot)
+      ? fs.readdirSync(browserRoot).filter((entry) => entry.startsWith("chromium-")).sort().reverse()
+      : [];
+    const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE && fs.existsSync(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE)
+      ? process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE
+      : chromiumDirectories
+        .map((entry) => path.join(browserRoot, entry, "chrome-win64", "chrome.exe"))
+        .find((candidate) => fs.existsSync(candidate));
+    if (!executablePath) {
+      context.skip("A local Chromium executable is not installed");
+      return;
+    }
+
+    const archiveStream = await createCrawlArchive(
+      database.getCrawlRun(run.id)!,
+      database.listCrawledPages(run.id),
+      artifactsPath,
+      database.listCrawlAssets(run.id),
+      database.getCrawlAssetReport(run.id)
+    );
+    const chunks: Buffer[] = [];
+    for await (const chunk of archiveStream) chunks.push(Buffer.from(chunk));
+    const archive = unzipSync(Buffer.concat(chunks));
+    const archivedEntry = strFromU8(archive["assets/example.com/scripts/entry.js"]!);
+    assert.match(archivedEntry, /https:\/\/api\.example\.net\/v1\/data/);
+    assert.match(archivedEntry, /window\.sameOriginApiPath\s*=\s*"\/api\/data\.json"/);
+    assert.ok(archive["assets/example.com/api/data.json"], "same-origin API data remains in its namespaced asset location");
+    assert.ok(archive["assets/api.example.net/v1/data"], "cross-origin data remains in its host namespace");
+    assert.ok(!archive["api/data.json"], "API data does not receive a same-origin root alias");
+    assert.ok(!archive["v1/data"], "cross-origin data does not receive a root alias");
+    assert.ok(!archive["images/duplicate.svg"], "ambiguous query variants do not overwrite one another");
+    assert.match(strFromU8(archive["index.html"]!), /<!doctype html>/i);
+    const manifest = JSON.parse(strFromU8(archive["manifest.json"]!)) as {
+      offlineReadiness: {
+        readyForLocalBrowsing: boolean;
+        structuralChecksPassed: boolean;
+        runtimeBehaviorTested: boolean;
+        unavailableRuntimeAssetPaths: number;
+      };
+      runtimeAssetAliases: {
+        mapped: number;
+        conflicts: Array<{ path: string; reason: string }>;
+      };
+    };
+    assert.equal(manifest.offlineReadiness.readyForLocalBrowsing, false);
+    assert.equal(manifest.offlineReadiness.structuralChecksPassed, false);
+    assert.equal(manifest.offlineReadiness.runtimeBehaviorTested, false);
+    assert.equal(manifest.offlineReadiness.unavailableRuntimeAssetPaths, 2);
+    assert.ok(manifest.runtimeAssetAliases.mapped >= 7);
+    assert.deepEqual(manifest.runtimeAssetAliases.conflicts, [
+      {
+        path: "images/duplicate.svg",
+        urls: [
+          "https://example.com/images/duplicate.svg?variant=one",
+          "https://example.com/images/duplicate.svg?variant=two"
+        ],
+        reason: "ASSET_PATH_CONFLICT"
+      },
+      {
+        path: "index.html",
+        urls: ["https://example.com/index.html"],
+        reason: "PAGE_PATH_CONFLICT"
+      }
+    ]);
+
+    localServer = http.createServer((request, response) => {
+      const requestPath = decodeURIComponent(new URL(request.url ?? "/", "http://localhost").pathname.slice(1));
+      const archivePath = requestPath || "index.html";
+      const file = archive[archivePath];
+      if (!file) {
+        response.writeHead(404);
+        response.end();
+        return;
+      }
+      const contentType = archivePath.endsWith(".html")
+        ? "text/html"
+        : archivePath.endsWith(".css")
+          ? "text/css"
+          : archivePath.endsWith(".js")
+            ? "text/javascript"
+            : archivePath.endsWith(".svg")
+              ? "image/svg+xml"
+              : "application/octet-stream";
+      response.writeHead(200, { "content-type": contentType });
+      response.end(Buffer.from(file));
+    });
+    await new Promise<void>((resolve) => localServer!.listen(0, "127.0.0.1", resolve));
+    const address = localServer.address() as { port: number };
+    browser = await chromium.launch({ headless: true, executablePath });
+    const page = await browser.newPage();
+    const local404s: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("response", (response) => {
+      if (response.status() === 404 && new URL(response.url()).origin === `http://127.0.0.1:${address.port}`) {
+        local404s.push(response.url());
+      }
+    });
+    page.on("pageerror", (error) => pageErrors.push(error.message));
+    await page.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "load" });
+    await page.waitForFunction(() => {
+      const images = [...document.images];
+      const htmlImage = document.querySelector<HTMLImageElement>("#html-image");
+      return images.length === 4 && images.every((image) => image.complete && image.naturalWidth > 0) &&
+        Boolean(htmlImage?.complete && htmlImage.naturalWidth > 0) &&
+        Boolean((window as Window & { apiUrl?: string }).apiUrl);
+    });
+    await page.waitForFunction(() => getComputedStyle(document.querySelector("#styled")!).backgroundImage !== "none");
+
+    const loadedImagePaths = await page.locator("img").evaluateAll((images) =>
+      images.map((image) => new URL((image as HTMLImageElement).src).pathname)
+    );
+    assert.deepEqual(loadedImagePaths.sort(), [
+      "/assets/example.com/images/html.svg",
+      "/assets/example.com/root-icon.svg",
+      "/uploads/generated-one.svg",
+      "/uploads/generated-two.svg"
+    ].sort());
+    assert.deepEqual(local404s, []);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser?.close();
     if (localServer?.listening) {
       await new Promise<void>((resolve, reject) =>
         localServer!.close((error) => error ? reject(error) : resolve())
