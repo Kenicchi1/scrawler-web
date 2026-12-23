@@ -46,6 +46,7 @@ export interface PublicHttpUrlResolution {
   url: URL;
   address: string;
   family: 4 | 6;
+  addresses?: Array<{ address: string; family: 4 | 6 }>;
 }
 
 type AddressLookup = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
@@ -75,10 +76,15 @@ export async function resolvePublicHttpUrl(
   if (addresses.length === 0) throw new Error("HOST_NOT_RESOLVED");
   if (addresses.some(({ address }) => isPrivateIp(address))) throw new Error("PRIVATE_NETWORK_BLOCKED");
   const selectedAddress = addresses[0]!;
+  const resolvedAddresses = addresses.map((candidate) => ({
+    address: candidate.address,
+    family: candidate.family as 4 | 6
+  }));
   return {
     url,
     address: selectedAddress.address,
-    family: selectedAddress.family as 4 | 6
+    family: selectedAddress.family as 4 | 6,
+    addresses: resolvedAddresses
   };
 }
 

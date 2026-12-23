@@ -11,6 +11,8 @@ import type { CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun } from "@extra
 import { findUniqueAssetFallbacks, identifyAsset } from "./asset-intelligence.js";
 
 const MAX_TEXT_REWRITE_BYTES = 50 * 1024 * 1024;
+const MAX_PORTABLE_ARCHIVE_PATH_BYTES = 180;
+const MAX_PORTABLE_ARCHIVE_SEGMENT_BYTES = 128;
 
 export function crawlPageKey(url: string): string {
   return createHash("sha256").update(url).digest("hex").slice(0, 20);
@@ -50,6 +52,11 @@ function appendQueryHash(filename: string, search: string): string {
     : `${filename}-${suffix}`;
 }
 
+function isPortableArchivePath(archivePath: string): boolean {
+  return Buffer.byteLength(archivePath) <= MAX_PORTABLE_ARCHIVE_PATH_BYTES &&
+    archivePath.split("/").every((segment) => Buffer.byteLength(segment) <= MAX_PORTABLE_ARCHIVE_SEGMENT_BYTES);
+}
+
 function urlArchivePath(input: string, root: string, page: boolean): string {
   const url = new URL(input);
   const segments = url.pathname.split("/").filter(Boolean).map(safeSegment);
@@ -65,23 +72,95 @@ function urlArchivePath(input: string, root: string, page: boolean): string {
   }
   const finalName = appendQueryHash(segments[segments.length - 1], url.search);
   segments[segments.length - 1] = finalName;
-  return [root, segments.join("/")].filter(Boolean).join("/");
+  const archivePath = [root, segments.join("/")].filter(Boolean).join("/");
+  if (isPortableArchivePath(archivePath)) return archivePath;
+
+  const extension = page
+    ? ".html"
+    : path.posix.extname(url.pathname).toLowerCase().replace(/[^a-z0-9.]/g, "").slice(0, 12) || ".asset";
+  const fallbackRoot = page ? "_long-pages" : root;
+  const hash = createHash("sha256").update(url.toString()).digest("hex");
+  return [fallbackRoot, `${hash}${extension}`].filter(Boolean).join("/");
 }
 
 function pageArchivePath(url: string): string {
   return urlArchivePath(url, "", true);
 }
 
-function assetArchivePath(url: string): string {
+function assetArchivePath(url: string, javascriptAsset = false): string {
   const parsed = new URL(url);
-  return urlArchivePath(url, `assets/${safeSegment(parsed.host)}`, false);
+  if (javascriptAsset && !path.posix.extname(parsed.pathname)) parsed.pathname += ".js";
+  const host = safeSegment(parsed.host);
+  const boundedHost = Buffer.byteLength(host) <= 64
+    ? host
+    : `${host.slice(0, 40)}-${createHash("sha256").update(host).digest("hex").slice(0, 16)}`;
+  return urlArchivePath(parsed.toString(), `assets/${boundedHost}`, false);
 }
 
-function runtimeAssetAliasPath(input: string): string {
+function runtimeAssetAliasPath(input: string, javascriptAsset = false): string {
   const url = new URL(input);
+  if (javascriptAsset && !path.posix.extname(url.pathname)) url.pathname += ".js";
   const segments = url.pathname.split("/").filter(Boolean).map(safeSegment);
   if (segments.length === 0 || url.pathname.endsWith("/")) segments.push("index.asset");
   return segments.join("/");
+}
+
+function isJavaScriptMimeType(mimeType: string | null | undefined): boolean {
+  const mime = mimeType?.split(";")[0]?.trim().toLowerCase();
+  return Boolean(mime && [
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "application/ecmascript"
+  ].includes(mime));
+}
+
+function archiveMimeType(archivePath: string): string {
+  const extension = path.posix.extname(archivePath).toLowerCase();
+  const mimeTypes: Record<string, string> = {
+    ".avif": "image/avif",
+    ".css": "text/css",
+    ".gif": "image/gif",
+    ".html": "text/html",
+    ".ico": "image/vnd.microsoft.icon",
+    ".jpeg": "image/jpeg",
+    ".jpg": "image/jpeg",
+    ".js": "text/javascript",
+    ".json": "application/json",
+    ".mjs": "text/javascript",
+    ".mp4": "video/mp4",
+    ".otf": "font/otf",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".wasm": "application/wasm",
+    ".webmanifest": "application/manifest+json",
+    ".webp": "image/webp",
+    ".webm": "video/webm",
+    ".woff": "font/woff",
+    ".woff2": "font/woff2"
+  };
+  return mimeTypes[extension] ?? "application/octet-stream";
+}
+
+function mimeTypeMatches(expected: string, actual: string): boolean {
+  const expectedMime = expected.split(";")[0]!.trim().toLowerCase();
+  const actualMime = actual.split(";")[0]!.trim().toLowerCase();
+  if (isJavaScriptMimeType(expectedMime)) return isJavaScriptMimeType(actualMime);
+  if (expectedMime === "application/manifest+json") {
+    return actualMime === "application/manifest+json" || actualMime === "application/json";
+  }
+  return expectedMime === actualMime;
+}
+
+function isManifestAsset(url: string, mimeType?: string | null): boolean {
+  return path.posix.extname(new URL(url).pathname).toLowerCase() === ".webmanifest" ||
+    mimeType?.split(";")[0]?.trim().toLowerCase() === "application/manifest+json";
+}
+
+function needsRootAssetAlias(asset: CrawlAsset | undefined, url: string): boolean {
+  const category = asset?.category ?? identifyAsset(url).category;
+  return category !== "data" || isManifestAsset(url, asset?.mimeType ?? asset?.browserMimeType);
 }
 
 export function crawlPageArchivePath(url: string): string {
@@ -128,6 +207,15 @@ function addFile(files: Map<string, ArchiveEntry>, archivePath: string, filePath
   if (!filePath || !fs.existsSync(filePath) || !fs.lstatSync(filePath).isFile()) return false;
   files.set(archivePath, { filePath });
   return true;
+}
+
+function findArchivePathConflict(paths: Iterable<string>, candidatePath: string): string | null {
+  for (const existingPath of paths) {
+    if (existingPath === candidatePath ||
+      existingPath.startsWith(`${candidatePath}/`) ||
+      candidatePath.startsWith(`${existingPath}/`)) return existingPath;
+  }
+  return null;
 }
 
 function createZipStream(files: Map<string, ArchiveEntry>): Readable {
@@ -534,6 +622,65 @@ function rewriteHtml(
   return serialize(document);
 }
 
+function archivePathFromLocalReference(reference: string, pagePath: string): string | null {
+  try {
+    const url = new URL(reference, `http://scrawler-archive.invalid/${encodeArchivePath(pagePath)}`);
+    if (url.origin !== "http://scrawler-archive.invalid") return null;
+    return url.pathname.split("/").filter(Boolean).map((segment) => {
+      try {
+        return decodeURIComponent(segment);
+      } catch {
+        return segment;
+      }
+    }).join("/");
+  } catch {
+    return null;
+  }
+}
+
+function rewriteLocalSubresourceIntegrity(
+  html: string,
+  pagePath: string,
+  files: Map<string, ArchiveEntry>
+): { html: string; updatedResources: number } {
+  const document = parse(html);
+  let updatedResources = 0;
+  const visit = (node: DefaultTreeAdapterMap["node"]): void => {
+    if ("tagName" in node && (node.tagName === "script" || node.tagName === "link")) {
+      const integrity = node.attrs.find((attribute) => attribute.name === "integrity");
+      const resource = node.attrs.find((attribute) =>
+        node.tagName === "script"
+          ? attribute.name === "src"
+          : attribute.name === "href"
+      );
+      const rel = node.attrs.find((attribute) => attribute.name === "rel")?.value.toLowerCase().split(/\s+/) ?? [];
+      const supportsIntegrity = node.tagName === "script" ||
+        rel.some((value) => ["stylesheet", "preload", "modulepreload"].includes(value));
+      if (integrity && resource && supportsIntegrity) {
+        const archivePath = archivePathFromLocalReference(resource.value, pagePath);
+        const entry = archivePath ? files.get(archivePath) : undefined;
+        if (entry) {
+          const bytes = "data" in entry ? entry.data : fs.readFileSync(entry.filePath);
+          const algorithms = integrity.value
+            .split(/\s+/)
+            .map((token) => /^sha(256|384|512)-/.exec(token)?.[1])
+            .filter((algorithm): algorithm is string => Boolean(algorithm));
+          const algorithm = algorithms
+            .sort((left, right) => Number(right) - Number(left))[0] ?? "384";
+          const replacement = `sha${algorithm}-${createHash(`sha${algorithm}`).update(bytes).digest("base64")}`;
+          if (integrity.value !== replacement) {
+            integrity.value = replacement;
+            updatedResources++;
+          }
+        }
+      }
+    }
+    if ("childNodes" in node) node.childNodes.forEach(visit);
+  };
+  visit(document);
+  return { html: serialize(document), updatedResources };
+}
+
 export function rewriteCrawlPreviewHtml(
   html: string,
   pageUrl: string,
@@ -595,10 +742,15 @@ export async function createCrawlArchive(
   const inventoryByUrl = new Map<string, CrawlAsset>();
   const archivedAssets: ArchivedAsset[] = [];
   const fallbackMetadataByAssetId = new Map<string, NonNullable<ArchivedAsset["fallback"]>>();
+  const javascriptAssetUrls = new Set(
+    pages.flatMap((page) => page.scriptUrls
+      .map((url) => normalizedUrl(url, page.url))
+      .filter((url): url is string => Boolean(url)))
+  );
   const runtimeAssetAliasConflicts: Array<{
     path: string;
     urls: string[];
-    reason: "PAGE_PATH_CONFLICT" | "ASSET_PATH_CONFLICT" | "RESERVED_PATH_CONFLICT";
+    reason: "PAGE_PATH_CONFLICT" | "ASSET_PATH_CONFLICT" | "RESERVED_PATH_CONFLICT" | "PATH_TOO_LONG_FOR_PORTABLE_EXTRACTION";
   }> = [];
   let runtimeAssetAliasesMapped = 0;
   const pageKeys = pages.map((page) => crawlPageKey(page.url));
@@ -609,7 +761,9 @@ export async function createCrawlArchive(
       .map((url) => normalizedUrl(url, asset.url))
       .filter((url): url is string => Boolean(url));
     for (const alias of aliases) inventoryByUrl.set(alias, asset);
-    if (asset.category === "data") aliases.forEach((alias) => preservedAssetUrls.add(alias));
+    if (asset.category === "data" && !aliases.some((alias) => isManifestAsset(alias, asset.mimeType))) {
+      aliases.forEach((alias) => preservedAssetUrls.add(alias));
+    }
 
     let archivePath: string | null = null;
     const storagePath = asset.storagePath
@@ -618,7 +772,11 @@ export async function createCrawlArchive(
     const archiveUrl = normalizedUrl(asset.canonicalUrl || asset.url, asset.url);
     if (asset.downloadStatus === "downloaded" && storagePath && archiveUrl) {
       try {
-        const candidatePath = assetArchivePath(archiveUrl);
+        const candidatePath = assetArchivePath(
+          archiveUrl,
+          javascriptAssetUrls.has(archiveUrl) || asset.category === "script" ||
+            isJavaScriptMimeType(asset.mimeType ?? asset.browserMimeType)
+        );
         if (addFile(files, candidatePath, storagePath)) {
           archivePath = candidatePath;
           mappedAssetPaths.add(path.resolve(storagePath));
@@ -698,15 +856,44 @@ export async function createCrawlArchive(
     }
   }
 
+  pages.forEach((page, index) => {
+    const pageKey = pageKeys[index];
+    for (const resourceUrl of page.assetUrls) {
+      const normalized = normalizedUrl(resourceUrl, page.url);
+      if (!normalized || assetPaths.has(normalized) || inventoryByUrl.has(normalized)) continue;
+      try {
+        const source = crawlAssetPath(artifactsPath, run.id, pageKey, normalized);
+        const archivePath = assetArchivePath(normalized, javascriptAssetUrls.has(normalized));
+        if (addFile(files, archivePath, source)) {
+          assetPaths.set(normalized, archivePath);
+          mappedAssetPaths.add(path.resolve(source));
+        }
+      } catch {
+        // Invalid resource URLs remain listed in the page manifest without a local file.
+      }
+    }
+  });
+
   const pageOrigins = new Set(pages.map((page) => new URL(page.url).origin));
+  const runtimeAliasPathsByUrl = new Map<string, string>();
   const runtimeAliasCandidates = new Map<string, { archivePath: string; urls: Set<string>; conflict: boolean }>();
-  const runtimeAliasCategories = new Set(["stylesheet", "script", "image", "font", "media", "model"]);
   for (const [url, archivePath] of assetPaths) {
     const asset = inventoryByUrl.get(url);
-    if (!asset || !runtimeAliasCategories.has(asset.category)) continue;
+    if (!needsRootAssetAlias(asset, url)) continue;
     const parsedUrl = new URL(url);
     if (!pageOrigins.has(parsedUrl.origin)) continue;
-    const aliasPath = runtimeAssetAliasPath(url);
+    const javascriptAsset = javascriptAssetUrls.has(url) || asset?.category === "script" ||
+      isJavaScriptMimeType(asset?.mimeType ?? asset?.browserMimeType);
+    const aliasPath = runtimeAssetAliasPath(url, javascriptAsset);
+    runtimeAliasPathsByUrl.set(url, aliasPath);
+    if (!isPortableArchivePath(aliasPath)) {
+      runtimeAssetAliasConflicts.push({
+        path: aliasPath,
+        urls: [url],
+        reason: "PATH_TOO_LONG_FOR_PORTABLE_EXTRACTION"
+      });
+      continue;
+    }
     const existing = runtimeAliasCandidates.get(aliasPath);
     if (existing) {
       existing.urls.add(url);
@@ -716,18 +903,22 @@ export async function createCrawlArchive(
     }
   }
 
+  const pagePathValues = new Set(pagePaths.values());
   const reservedPaths = new Set([
-    ...pagePaths.values(),
+    ...pagePathValues,
     "README.txt",
     "manifest.json",
     ...pages.map((_page, index) => `screenshots/page-${String(index + 1).padStart(3, "0")}.png`)
   ]);
   for (const [aliasPath, candidate] of runtimeAliasCandidates) {
-    if (reservedPaths.has(aliasPath)) {
+    const reservedConflict = findArchivePathConflict(reservedPaths, aliasPath);
+    if (reservedConflict) {
       runtimeAssetAliasConflicts.push({
         path: aliasPath,
         urls: [...candidate.urls],
-        reason: [...pagePaths.values()].includes(aliasPath) ? "PAGE_PATH_CONFLICT" : "RESERVED_PATH_CONFLICT"
+        reason: findArchivePathConflict(pagePathValues, aliasPath)
+          ? "PAGE_PATH_CONFLICT"
+          : "RESERVED_PATH_CONFLICT"
       });
       continue;
     }
@@ -740,7 +931,7 @@ export async function createCrawlArchive(
       continue;
     }
     const entry = files.get(candidate.archivePath);
-    if (!entry || files.has(aliasPath)) {
+    if (!entry || findArchivePathConflict(files.keys(), aliasPath)) {
       runtimeAssetAliasConflicts.push({
         path: aliasPath,
         urls: [...candidate.urls],
@@ -751,24 +942,6 @@ export async function createCrawlArchive(
     files.set(aliasPath, entry);
     runtimeAssetAliasesMapped++;
   }
-
-  pages.forEach((page, index) => {
-    const pageKey = pageKeys[index];
-    for (const resourceUrl of page.assetUrls) {
-      const normalized = normalizedUrl(resourceUrl, page.url);
-      if (!normalized || assetPaths.has(normalized) || inventoryByUrl.has(normalized)) continue;
-      try {
-        const source = crawlAssetPath(artifactsPath, run.id, pageKey, normalized);
-        const archivePath = assetArchivePath(normalized);
-        if (addFile(files, archivePath, source)) {
-          assetPaths.set(normalized, archivePath);
-          mappedAssetPaths.add(path.resolve(source));
-        }
-      } catch {
-        // Invalid resource URLs remain listed in the page manifest without a local file.
-      }
-    }
-  });
 
   const unavailableAssetUrls = new Set<string>();
   for (const asset of assets) {
@@ -947,16 +1120,89 @@ export async function createCrawlArchive(
     if (entry && !files.has(alias)) files.set(alias, entry);
   }
 
-  const criticalAssetCategories = new Set(["stylesheet", "script", "image", "font", "media"]);
-  const criticalResources = archivedPages.flatMap((page) => page.resources)
-    .filter((resource) => {
-      const url = normalizedUrl(resource.url, resource.url);
-      const category = resource.category ?? (url ? identifyAsset(url).category : "unknown");
-      return criticalAssetCategories.has(category);
+  let subresourceIntegrityUpdates = 0;
+  for (const page of archivedPages) {
+    if (!page.path) continue;
+    const entry = files.get(page.path);
+    if (!entry || !("data" in entry)) continue;
+    const rewritten = rewriteLocalSubresourceIntegrity(
+      new TextDecoder().decode(entry.data),
+      page.path,
+      files
+    );
+    if (rewritten.updatedResources === 0) continue;
+    subresourceIntegrityUpdates += rewritten.updatedResources;
+    files.set(page.path, {
+      data: strToU8(await format(rewritten.html, { parser: "html", embeddedLanguageFormatting: "off" }))
     });
-  const unavailableCriticalUrls = new Set(criticalResources
-    .filter((resource) => resource.path === null)
-    .map((resource) => normalizedUrl(resource.url, resource.url))
+  }
+
+  const criticalResourcesByUrl = new Map<string, (typeof archivedPages)[number]["resources"][number]>();
+  for (const resource of archivedPages.flatMap((page) => page.resources)) {
+    const url = normalizedUrl(resource.url, resource.url);
+    if (!url) continue;
+    const asset = inventoryByUrl.get(url);
+    const category = resource.category ?? identifyAsset(url, asset?.mimeType ?? "").category;
+    const isCritical = ["stylesheet", "script", "image", "font", "media"].includes(category) ||
+      isManifestAsset(url, asset?.mimeType ?? asset?.browserMimeType) ||
+      path.posix.extname(new URL(url).pathname).toLowerCase() === ".wasm" ||
+      asset?.mimeType?.split(";")[0]?.trim().toLowerCase() === "application/wasm";
+    if (isCritical && !criticalResourcesByUrl.has(url)) criticalResourcesByUrl.set(url, resource);
+  }
+  const criticalResources = [...criticalResourcesByUrl.values()];
+  const conflictingAliasPaths = new Set(runtimeAssetAliasConflicts.map((conflict) => conflict.path));
+  const localAssetChecks = criticalResources.map((resource) => {
+    const url = normalizedUrl(resource.url, resource.url) ?? resource.url;
+    const asset = inventoryByUrl.get(url);
+    const archivePath = resource.path;
+    const aliasPath = runtimeAliasPathsByUrl.get(url);
+    const sameOriginAsset = pageOrigins.has(new URL(url).origin);
+    const observedAtRuntime = Boolean(asset && (
+      asset.resourceType === "fetch" ||
+      asset.resourceType === "xhr" ||
+      asset.initiatorType === "script"
+    ));
+    const localArchivePath = observedAtRuntime && aliasPath ? aliasPath : archivePath;
+    const localPath = localArchivePath
+      ? `/${encodeArchivePath(localArchivePath)}`
+      : sameOriginAsset
+        ? new URL(url).pathname
+        : null;
+    const category = resource.category ?? identifyAsset(url, asset?.mimeType ?? "").category;
+    let expectedMimeType = asset?.mimeType ?? asset?.browserMimeType ?? null;
+    if (category === "script") expectedMimeType = "text/javascript";
+    else if (path.posix.extname(new URL(url).pathname).toLowerCase() === ".wasm") {
+      expectedMimeType = "application/wasm";
+    } else if (isManifestAsset(url, expectedMimeType)) {
+      expectedMimeType = "application/manifest+json";
+    }
+
+    let reason: string | null = null;
+    let servedMimeType: string | null = null;
+    if (aliasPath && conflictingAliasPaths.has(aliasPath)) {
+      reason = "ROOT_ALIAS_CONFLICT";
+    } else if (!sameOriginAsset && !archivePath) {
+      reason = "EXTERNAL_RESOURCE_NOT_ARCHIVED";
+    } else if (!localArchivePath || !files.has(localArchivePath)) {
+      reason = "ASSET_NOT_IN_ARCHIVE";
+    } else {
+      servedMimeType = archiveMimeType(localArchivePath);
+      if (expectedMimeType && !mimeTypeMatches(expectedMimeType, servedMimeType)) {
+        reason = "MIME_TYPE_MISMATCH";
+      }
+    }
+    return {
+      url: resource.url,
+      localPath,
+      expectedMimeType,
+      servedMimeType,
+      status: reason ? "unavailable" as const : "available" as const,
+      reason
+    };
+  });
+  const unavailableCriticalUrls = new Set(localAssetChecks
+    .filter((check) => check.status !== "available")
+    .map((check) => normalizedUrl(check.url, check.url))
     .filter((url): url is string => Boolean(url)));
   const unlistedUnavailableDependencies = javascriptRewriteWarnings.filter((warning) =>
     warning.reason === "JAVASCRIPT_DEPENDENCY_UNAVAILABLE" &&
@@ -966,10 +1212,12 @@ export async function createCrawlArchive(
   const pagesWithHtml = archivedPages.filter((page) => page.path !== null).length;
   const startPageIncluded = files.has("index.html");
   const runtimeBehaviorTested = false;
+  const unavailableCriticalResourceCount = localAssetChecks.filter((check) => check.status !== "available").length +
+    unlistedUnavailableDependencies;
   const structuralChecksPassed = javascriptRewriteWarnings.length === 0 &&
     startPageIncluded &&
     pagesWithHtml === archivedPages.length &&
-    criticalResources.every((resource) => resource.path !== null) &&
+    unavailableCriticalResourceCount === 0 &&
     runtimeAssetAliasConflicts.length === 0;
 
   const assetRoot = path.resolve(artifactsPath, `${run.id}-assets`);
@@ -1011,9 +1259,8 @@ export async function createCrawlArchive(
       capturedPages: archivedPages.length,
       pagesWithHtml,
       criticalResources: criticalResources.length,
-      availableCriticalResources: criticalResources.filter((resource) => resource.path !== null).length,
-      unavailableCriticalResources: criticalResources.filter((resource) => resource.path === null).length +
-        unlistedUnavailableDependencies,
+      availableCriticalResources: criticalResources.length - unavailableCriticalResourceCount,
+      unavailableCriticalResources: unavailableCriticalResourceCount,
       structuralChecksPassed,
       unavailableRuntimeAssetPaths: runtimeAssetAliasConflicts.length,
       readyForLocalBrowsing: runtimeBehaviorTested && structuralChecksPassed,
@@ -1022,6 +1269,10 @@ export async function createCrawlArchive(
     },
     pages: archivedPages,
     assets: archivedAssets,
+    localAssetChecks,
+    subresourceIntegrity: {
+      updatedResources: subresourceIntegrityUpdates
+    },
     javascriptRewriteWarnings,
     runtimeAssetAliases: {
       mapped: runtimeAssetAliasesMapped,

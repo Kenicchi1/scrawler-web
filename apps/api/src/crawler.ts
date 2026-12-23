@@ -153,6 +153,14 @@ export function isCloudflareRumTelemetryUrl(input: string): boolean {
   }
 }
 
+export function isTransientChallengePlatformUrl(input: string): boolean {
+  try {
+    return /^\/cdn-cgi\/challenge-platform(?:\/|$)/i.test(new URL(input).pathname);
+  } catch {
+    return false;
+  }
+}
+
 function splitCssTopLevel(value: string, separator: string): string[] {
   const parts: string[] = [];
   let start = 0;
@@ -600,6 +608,7 @@ export class Crawler {
         acceptDownloads: false,
         javaScriptEnabled: true
       });
+      const routeFailureMessages = new Map<string, string>();
       await context.route("**/*", async (route) => {
         const request = route.request();
         const requestUrl = request.url();
@@ -640,7 +649,13 @@ export class Crawler {
             headers: Object.fromEntries(response.headers.entries()),
             ...(body === undefined ? {} : { body })
           });
-        } catch {
+        } catch (error) {
+          const code = error instanceof Error
+            ? error.message.match(/(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENETUNREACH|EAI_AGAIN|EHOSTUNREACH)/)?.[0] ??
+              error.message.slice(0, 180)
+            : "PUBLIC_HTTP_REQUEST_FAILED";
+          routeFailureMessages.set(requestUrl, `${code} while fetching ${requestUrl}`);
+          console.warn(`Crawler route fetch failed for ${requestUrl}: ${code}`);
           await route.abort("blockedbyclient");
         }
       });
@@ -669,6 +684,7 @@ export class Crawler {
         const interactionUrls = new Set<string>();
         let interactionDiscoveryActive = false;
         const recordBrowserResource = (resourceUrl: string, metadata: Partial<BrowserResourceMetadata>) => {
+          if (isTransientChallengePlatformUrl(resourceUrl)) return;
           const canonicalUrl = normalizeAssetUrl(resourceUrl);
           if (!canonicalUrl) return;
           const previous = observedResources.get(canonicalUrl) ?? {};
@@ -695,6 +711,7 @@ export class Crawler {
         page.on("response", (response) => {
           const request = response.request();
           if (isMainFrameNavigation(request)) return;
+          if (isTransientChallengePlatformUrl(request.url())) return;
           const headers = response.headers();
           const contentLength = Number(headers["content-length"]);
           const canonicalUrl = normalizeAssetUrl(request.url());
@@ -954,7 +971,8 @@ export class Crawler {
           ], resourceUrls.baseUrl);
           const eligibleDiscoveries = allDiscoveries.filter((discovery) => {
             const metadata = discovery.browserMetadata;
-            return !isFrameworkTransportResource({
+            return !isTransientChallengePlatformUrl(discovery.url) &&
+              !isFrameworkTransportResource({
               url: discovery.url,
               resourceType: metadata?.resourceType,
               mimeType: metadata?.browserMimeType
@@ -1038,7 +1056,10 @@ export class Crawler {
             }
           }
         } catch (error) {
-          const message = pageFailureMessage(error);
+          const routeFailure = routeFailureMessages.get(normalized);
+          const message = routeFailure
+            ? pageFailureMessage(new Error(routeFailure))
+            : pageFailureMessage(error);
           console.warn(`Failed to crawl page ${new URL(normalized).pathname}: ${message}`);
           database.addCrawledPage({
             runId,
@@ -1464,6 +1485,7 @@ export class Crawler {
     };
     while (cursor < queue.length && seen.size < config.crawlerMaxAssetsPerPage) {
       const discovery = queue[cursor++]!;
+      if (isTransientChallengePlatformUrl(discovery.url)) continue;
       const normalizedUrl = normalizeAssetUrl(discovery.url);
       if (!normalizedUrl) continue;
       const url = new URL(normalizedUrl);

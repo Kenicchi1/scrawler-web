@@ -147,71 +147,90 @@ export function requestPinnedPublicHttp(
   resolution: PublicHttpUrlResolution,
   options: PublicHttpRequestOptions = {}
 ): Promise<Response> {
-  const { url, address, family } = resolution;
-  const method = options.method ?? "GET";
-  const headers: Record<string, string> = {};
-  new Headers(options.headers).forEach((value, name) => {
-    headers[name] = value;
-  });
+  const candidates = resolution.addresses?.length
+    ? resolution.addresses
+    : [{ address: resolution.address, family: resolution.family }];
 
-  return new Promise((resolve, reject) => {
-    const requestOptions: http.RequestOptions = {
-      method,
-      headers,
-      signal: options.signal,
-      lookup: (_hostname, lookupOptions, callback) => {
-        if (lookupOptions.all) {
-          callback(null, [{ address, family }]);
-        } else {
-          callback(null, address, family);
-        }
-      }
-    };
-    const handleResponse = (incoming: http.IncomingMessage) => {
-      const responseHeaders = new Headers();
-      for (const [name, value] of Object.entries(incoming.headers)) {
-        if (value === undefined) continue;
-        if (Array.isArray(value)) {
-          for (const item of value) responseHeaders.append(name, item);
-        } else {
-          responseHeaders.append(name, value);
-        }
-      }
+  const attempt = (candidate: { address: string; family: 4 | 6 }): Promise<Response> => {
+    const { url } = resolution;
+    const { address, family } = candidate;
+    const method = options.method ?? "GET";
+    const headers: Record<string, string> = {};
+    new Headers(options.headers).forEach((value, name) => {
+      headers[name] = value;
+    });
 
-      const status = incoming.statusCode ?? 502;
-      const hasBody = method.toUpperCase() !== "HEAD" && status !== 204 && status !== 205 && status !== 304;
-      const body = hasBody
-        ? new ReadableStream<Uint8Array>({
-          start(controller) {
-            incoming.on("data", (chunk: Buffer | string) => {
-              controller.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
-            });
-            incoming.on("end", () => controller.close());
-            incoming.on("error", (error) => controller.error(error));
-          },
-          cancel() {
-            incoming.destroy();
+    return new Promise((resolve, reject) => {
+      const requestOptions: http.RequestOptions = {
+        method,
+        headers,
+        signal: options.signal,
+        lookup: (_hostname, lookupOptions, callback) => {
+          if (lookupOptions.all) {
+            callback(null, [{ address, family }]);
+          } else {
+            callback(null, address, family);
           }
-        })
-        : null;
-      for (const [name, value] of responseHeaders.entries()) {
-        if (["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"].includes(name)) {
-          responseHeaders.delete(name);
         }
-      }
-      if (!hasBody) incoming.resume();
-      resolve(new Response(body, {
-        status,
-        statusText: incoming.statusMessage,
-        headers: responseHeaders
-      }));
-    };
+      };
+      const handleResponse = (incoming: http.IncomingMessage) => {
+        const responseHeaders = new Headers();
+        for (const [name, value] of Object.entries(incoming.headers)) {
+          if (value === undefined) continue;
+          if (Array.isArray(value)) {
+            for (const item of value) responseHeaders.append(name, item);
+          } else {
+            responseHeaders.append(name, value);
+          }
+        }
+        const status = incoming.statusCode ?? 502;
+        const hasBody = method.toUpperCase() !== "HEAD" && status !== 204 && status !== 205 && status !== 304;
+        const body = hasBody
+          ? new ReadableStream<Uint8Array>({
+            start(controller) {
+              incoming.on("data", (chunk: Buffer | string) => {
+                controller.enqueue(typeof chunk === "string" ? new TextEncoder().encode(chunk) : new Uint8Array(chunk));
+              });
+              incoming.on("end", () => controller.close());
+              incoming.on("error", (error) => controller.error(error));
+            },
+            cancel() {
+              incoming.destroy();
+            }
+          })
+          : null;
+        for (const [name, value] of responseHeaders.entries()) {
+          if (["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade"].includes(name)) {
+            responseHeaders.delete(name);
+          }
+        }
+        if (!hasBody) incoming.resume();
+        resolve(new Response(body, {
+          status,
+          statusText: incoming.statusMessage,
+          headers: responseHeaders
+        }));
+      };
 
-    const request = url.protocol === "https:"
-      ? https.request(url, requestOptions, handleResponse)
-      : http.request(url, requestOptions, handleResponse);
-    request.on("error", reject);
-    if (options.body !== undefined) request.write(options.body);
-    request.end();
-  });
+      const request = url.protocol === "https:"
+        ? https.request(url, requestOptions, handleResponse)
+        : http.request(url, requestOptions, handleResponse);
+      request.on("error", reject);
+      if (options.body !== undefined) request.write(options.body);
+      request.end();
+    });
+  };
+
+  return (async () => {
+    let lastError: unknown = null;
+    for (const candidate of candidates) {
+      if (options.signal?.aborted) throw options.signal.reason ?? new Error("REQUEST_ABORTED");
+      try {
+        return await attempt(candidate);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError ?? new Error("PUBLIC_HTTP_CONNECTION_FAILED");
+  })();
 }
