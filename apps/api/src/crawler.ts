@@ -31,6 +31,8 @@ const LOADER_SETTLE_TIMEOUT_MS = 15_000;
 const MAX_INLINE_TEXT_ASSET_BYTES = 50 * 1024 * 1024;
 const JAVASCRIPT_RESOURCE_ASSIGNMENT_PATTERN =
   /(?:\b(?:const|let|var)\s+[\w$]*(?:src|href|url|asset|image|texture|font|poster|stylesheet|script|media|animation)[\w$]*\s*=|\.(?:src|href|poster|srcset|backgroundImage)\s*=|setAttribute\(\s*["'](?:src|href|poster|srcset)["']\s*,)\s*(["'`])((?:(?:https?:)?\/\/|\/|\.\.?\/)[^"'`\s\\]+)\1/gi;
+const JAVASCRIPT_ASSET_LITERAL_PATTERN =
+  /(["'`])((?:(?:https?:)?\/\/|\/|\.\.?\/)[^"'`\s\\]+?\.(?:apng|avif|bmp|gif|ico|jpe?g|png|svgz?|webp|eot|otf|ttf|woff2?|aac|aiff|avi|flac|flv|m4a|m4b|m4s|m4v|mid|midi|mkv|mov|mp3|mp4|mpeg|mpg|mpd|m3u8|oga|ogg|ogv|opus|ts|wav|webm|wasm|3ds|dae|exr|fbx|glb|gltf|hdr|ktx2?|mtl|obj|ply|stl|usdz|css|cjs|mjs|js)(?:[?#][^"'`\s\\]*)?)\1/gi;
 const JSON_RESOURCE_KEY_PATTERN =
   /["'](?:src|href|url|uri|image|images|poster|texture|font|asset|assets|animation|stylesheet|script|media|source|icon|manifest|data)(?:Url|URI|Src|Path)?["']\s*:\s*["']((?:(?:https?:)?\/\/|\/|\.\.?\/)[^"'`\s]+)["']/gi;
 
@@ -133,6 +135,15 @@ export function isSamePageDocumentReference(input: {
   if (input.discoveryMethods.includes("rendered-download-link")) return false;
   const url = normalizeAssetUrl(input.url);
   return url !== null && url === normalizeAssetUrl(input.pageUrl);
+}
+
+function isTelemetryAssetReference(reference: string): boolean {
+  try {
+    const pathname = new URL(reference, "https://scrawler.invalid").pathname.toLowerCase();
+    return /(?:^|\/)(?:tracking|analytics|telemetry)(?:\/|$)/.test(pathname);
+  } catch {
+    return false;
+  }
 }
 
 export interface CssomRuleSource {
@@ -336,6 +347,40 @@ export function mergeResourceDiscoveries(
   return [...merged.values()];
 }
 
+function findHtmlBaseUrl(node: DefaultTreeAdapterMap["node"], baseUrl: string): string | null {
+  if ("tagName" in node && node.tagName === "base") {
+    const href = node.attrs.find((attribute) => attribute.name === "href")?.value;
+    if (href) return normalizeAssetUrl(href, baseUrl);
+  }
+  if ("childNodes" in node) {
+    for (const child of node.childNodes) {
+      const found = findHtmlBaseUrl(child, baseUrl);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function extractHtmlPageLinks(html: string, baseUrl: string): string[] {
+  const document = parseHtml(html);
+  const documentBase = findHtmlBaseUrl(document, baseUrl) ?? baseUrl;
+  const links = new Set<string>();
+  const visit = (node: DefaultTreeAdapterMap["node"]): void => {
+    if ("tagName" in node && node.tagName === "a") {
+      const href = node.attrs.find((attribute) => attribute.name === "href")?.value;
+      if (href && !href.trim().startsWith("#")) {
+        const normalized = normalizeAssetUrl(href, documentBase);
+        if (normalized) links.add(normalized);
+      }
+    }
+    if ("childNodes" in node) {
+      for (const child of node.childNodes) visit(child);
+    }
+  };
+  visit(document);
+  return [...links];
+}
+
 export function extractHtmlResourceReferences(html: string, baseUrl: string): string[] {
   const document = parseHtml(html);
   const add = (value: string, targetBase: string, output: Set<string>) => {
@@ -344,20 +389,7 @@ export function extractHtmlResourceReferences(html: string, baseUrl: string): st
     const normalized = normalizeAssetUrl(reference, targetBase);
     if (normalized) output.add(normalized);
   };
-  const findBaseUrl = (node: DefaultTreeAdapterMap["node"]): string | null => {
-    if ("tagName" in node && node.tagName === "base") {
-      const href = node.attrs.find((attribute) => attribute.name === "href")?.value;
-      if (href) return normalizeAssetUrl(href, baseUrl);
-    }
-    if ("childNodes" in node) {
-      for (const child of node.childNodes) {
-        const found = findBaseUrl(child);
-        if (found) return found;
-      }
-    }
-    return null;
-  };
-  const documentBase = findBaseUrl(document) ?? baseUrl;
+  const documentBase = findHtmlBaseUrl(document, baseUrl) ?? baseUrl;
   const references = new Set<string>();
   const srcsetAttributes = new Set(["srcset", "imagesrcset", "data-srcset", "data-lazy-srcset"]);
   const animationAttributes = new Set([
@@ -514,6 +546,9 @@ export function extractResourceReferences(body: string, contentType: string, bas
     for (const match of body.matchAll(importMetaUrlPattern)) add(match[2]!, baseUrl);
     for (const match of body.matchAll(/[#@]\s*sourceMappingURL\s*=\s*([^\s*]+)/g)) add(match[1]);
     for (const match of body.matchAll(JAVASCRIPT_RESOURCE_ASSIGNMENT_PATTERN)) add(match[2]);
+    for (const match of body.matchAll(JAVASCRIPT_ASSET_LITERAL_PATTERN)) {
+      if (!isTelemetryAssetReference(match[2]!)) add(match[2]!);
+    }
   }
 
   if (type === "application/json" || type.endsWith("+json") || /\.json(?:$|[?#])/i.test(baseUrl)) {
@@ -1040,9 +1075,7 @@ export class Crawler {
           database.updateCrawlRun(runId, { pagesCrawled });
 
           if (item.depth < maxDepth) {
-            const links = await page.locator("a[href]").evaluateAll((elements) =>
-              elements.map((element) => (element as HTMLAnchorElement).href)
-            );
+            const links = extractHtmlPageLinks(html, pageUrl);
             for (const link of links.slice(0, 50)) {
               try {
                 const candidate = await assertPublicHttpUrl(link);

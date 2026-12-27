@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Recursively discover literal font, image, audio/video, model, and WASM URLs embedded in JavaScript resource objects, and include nested critical assets in archive readiness diagnostics.
+- Preserved safe Next.js static chunk root URLs through archive rewriting, stored query-specific image-optimizer results separately, and reported form submissions that require a backend.
+- Added an HTTP-served Chromium archive regression covering Next-style chunks, client-side controls, image loading, local routes, browser errors, and backend-dependent forms.
+- Prevented archive pretty-printing from changing hydration-sensitive React markup, and added static-route navigation plus captured cross-origin image mapping for Next.js sites.
 - Fixed recursive dependency discovery for browser-captured JavaScript, corrected rewritten module literal quoting, and surfaced missing module dependencies in archive readiness diagnostics.
 - Added bounded reuse of successful Playwright response bodies for assets, including public JSON/XHR/fetch data and media, with browser/direct/existing provenance.
 - Improved HTTP status and MIME classification, HTML fallback diagnostics, retry reporting, and Retry-After/HTTP-date backoff handling.

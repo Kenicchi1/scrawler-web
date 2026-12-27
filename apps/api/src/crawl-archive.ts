@@ -5,8 +5,7 @@ import path from "node:path";
 import { PassThrough, Readable } from "node:stream";
 import { strToU8, Zip, ZipPassThrough } from "fflate";
 import { init as initializeModuleLexer, parse as parseModule } from "es-module-lexer";
-import { parse, serialize, type DefaultTreeAdapterMap } from "parse5";
-import { format } from "prettier";
+import { defaultTreeAdapter, html as parse5Html, parse, serialize, type DefaultTreeAdapterMap } from "parse5";
 import type { CrawlAsset, CrawlAssetReport, CrawledPage, CrawlRun } from "@extractor/shared";
 import { findUniqueAssetFallbacks, identifyAsset } from "./asset-intelligence.js";
 
@@ -87,22 +86,21 @@ function pageArchivePath(url: string): string {
   return urlArchivePath(url, "", true);
 }
 
-function assetArchivePath(url: string, javascriptAsset = false): string {
-  const parsed = new URL(url);
-  if (javascriptAsset && !path.posix.extname(parsed.pathname)) parsed.pathname += ".js";
-  const host = safeSegment(parsed.host);
-  const boundedHost = Buffer.byteLength(host) <= 64
-    ? host
-    : `${host.slice(0, 40)}-${createHash("sha256").update(host).digest("hex").slice(0, 16)}`;
-  return urlArchivePath(parsed.toString(), `assets/${boundedHost}`, false);
-}
-
 function runtimeAssetAliasPath(input: string, javascriptAsset = false): string {
   const url = new URL(input);
   if (javascriptAsset && !path.posix.extname(url.pathname)) url.pathname += ".js";
   const segments = url.pathname.split("/").filter(Boolean).map(safeSegment);
   if (segments.length === 0 || url.pathname.endsWith("/")) segments.push("index.asset");
   return segments.join("/");
+}
+
+function isNextImageOptimizerUrl(input: string): boolean {
+  try {
+    const url = new URL(input);
+    return url.pathname === "/_next/image" && url.searchParams.has("url");
+  } catch {
+    return false;
+  }
 }
 
 function isJavaScriptMimeType(mimeType: string | null | undefined): boolean {
@@ -129,6 +127,7 @@ function archiveMimeType(archivePath: string): string {
     ".js": "text/javascript",
     ".json": "application/json",
     ".mjs": "text/javascript",
+    ".mp3": "audio/mpeg",
     ".mp4": "video/mp4",
     ".otf": "font/otf",
     ".png": "image/png",
@@ -159,16 +158,44 @@ function isManifestAsset(url: string, mimeType?: string | null): boolean {
 }
 
 function needsRootAssetAlias(asset: CrawlAsset | undefined, url: string): boolean {
+  if (isNextImageOptimizerUrl(url)) return false;
   const category = asset?.category ?? identifyAsset(url).category;
   return category !== "data" || isManifestAsset(url, asset?.mimeType ?? asset?.browserMimeType);
+}
+
+function nextImageExtension(mimeType: string | null | undefined): string | null {
+  const mime = mimeType?.split(";")[0]?.trim().toLowerCase();
+  const extensions: Record<string, string> = {
+    "image/avif": ".avif",
+    "image/gif": ".gif",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/svg+xml": ".svg",
+    "image/webp": ".webp"
+  };
+  return mime ? extensions[mime] ?? null : null;
+}
+
+function archiveAssetPath(url: string, javascriptAsset: boolean, mimeType?: string | null): string {
+  const parsed = new URL(url);
+  if (javascriptAsset && !path.posix.extname(parsed.pathname)) {
+    parsed.pathname += ".js";
+  } else if (isNextImageOptimizerUrl(url) && !path.posix.extname(parsed.pathname)) {
+    parsed.pathname += nextImageExtension(mimeType) ?? ".asset";
+  }
+  const host = safeSegment(parsed.host);
+  const boundedHost = Buffer.byteLength(host) <= 64
+    ? host
+    : `${host.slice(0, 40)}-${createHash("sha256").update(host).digest("hex").slice(0, 16)}`;
+  return urlArchivePath(parsed.toString(), `assets/${boundedHost}`, false);
 }
 
 export function crawlPageArchivePath(url: string): string {
   return pageArchivePath(url);
 }
 
-export function crawlAssetArchivePath(url: string): string {
-  return assetArchivePath(url);
+export function crawlAssetArchivePath(url: string, mimeType?: string | null): string {
+  return archiveAssetPath(url, false, mimeType);
 }
 
 function normalizedUrl(input: string, baseUrl: string): string | null {
@@ -622,6 +649,118 @@ function rewriteHtml(
   return serialize(document);
 }
 
+function addNextImageBridge(html: string, bridgePath: string): string {
+  const document = parse(html);
+  const findHead = (node: DefaultTreeAdapterMap["node"]): DefaultTreeAdapterMap["element"] | null => {
+    if ("tagName" in node && node.tagName === "head") return node;
+    if ("childNodes" in node) {
+      for (const child of node.childNodes) {
+        const head = findHead(child);
+        if (head) return head;
+      }
+    }
+    return null;
+  };
+  const head = findHead(document);
+  if (!head) return html;
+  const script = defaultTreeAdapter.createElement("script", parse5Html.NS.HTML, [{
+    name: "src",
+    value: `/${encodeArchivePath(bridgePath)}`
+  }]);
+  defaultTreeAdapter.insertBefore(head, script, head.childNodes[0] ?? null);
+  return serialize(document);
+}
+
+function nextImageBridgeScript(
+  mappings: Array<{ source: string; localPath: string }>,
+  capturedRoutes: Array<{ sourcePath: string; localPath: string }>
+): string {
+  return `(() => {
+  const localImages = new Map(Object.entries(${JSON.stringify(Object.fromEntries(
+    mappings.map((mapping) => [mapping.source, mapping.localPath])
+  ))}));
+  const localRoutes = new Map(Object.entries(${JSON.stringify(Object.fromEntries(
+    capturedRoutes.map((route) => [route.sourcePath, route.localPath])
+  ))}));
+  const normalizePath = (value) => {
+    try {
+      const url = new URL(value, location.href);
+      return url.origin === location.origin ? url.pathname : null;
+    } catch {
+      return null;
+    }
+  };
+  const rewriteUrl = (value) => {
+    try {
+      const url = new URL(value, document.baseURI);
+      url.hash = "";
+      const directMatch = localImages.get(url.toString());
+      if (directMatch) return directMatch;
+      if (url.origin !== location.origin || url.pathname !== "/_next/image") return value;
+      return localImages.get(url.searchParams.get("url")) || value;
+    } catch {
+      return value;
+    }
+  };
+  const rewriteSrcset = (value) => value.split(",").map((candidate) => {
+    const [url, ...descriptors] = candidate.trim().split(/\\s+/);
+    return [rewriteUrl(url), ...descriptors].join(" ");
+  }).join(", ");
+  const setAttribute = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function(name, value) {
+    const attribute = name.toLowerCase();
+    if (this instanceof HTMLImageElement && attribute === "src") value = rewriteUrl(value);
+    if (this instanceof HTMLImageElement && attribute === "srcset") value = rewriteSrcset(value);
+    if (this instanceof HTMLLinkElement && attribute === "href") value = rewriteUrl(value);
+    if (this instanceof HTMLLinkElement && attribute === "imagesrcset") value = rewriteSrcset(value);
+    return setAttribute.call(this, name, value);
+  };
+  for (const [prototype, property, rewrite] of [
+    [HTMLImageElement.prototype, "src", rewriteUrl],
+    [HTMLImageElement.prototype, "srcset", rewriteSrcset],
+    [HTMLLinkElement.prototype, "href", rewriteUrl],
+    [HTMLLinkElement.prototype, "imageSrcset", rewriteSrcset]
+  ]) {
+    const descriptor = Object.getOwnPropertyDescriptor(prototype, property);
+    if (!descriptor?.get || !descriptor.set || !descriptor.configurable) continue;
+    Object.defineProperty(prototype, property, {
+      configurable: descriptor.configurable,
+      enumerable: descriptor.enumerable,
+      get: descriptor.get,
+      set(value) { descriptor.set.call(this, rewrite(String(value))); }
+    });
+  }
+  window.addEventListener("click", (event) => {
+    if (!(event instanceof MouseEvent) || event.defaultPrevented ||
+      event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const target = event.target instanceof Element ? event.target.closest("a[href]") : null;
+    if (!(target instanceof HTMLAnchorElement) || target.target && target.target !== "_self" ||
+      target.hasAttribute("download")) return;
+    const path = normalizePath(target.href);
+    if (!path) return;
+    const localPath = localRoutes.get(path);
+    if (!localPath) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    location.assign(localPath);
+  }, true);
+  const nativeFetch = window.fetch;
+  window.fetch = function(input, init) {
+    let url;
+    try {
+      const requestUrl = input instanceof Request ? input.url : String(input);
+      url = new URL(requestUrl, location.href);
+    } catch {
+      return nativeFetch.call(this, input, init);
+    }
+    if (url.origin === location.origin && url.searchParams.has("_rsc")) {
+      return Promise.reject(new DOMException("RSC navigation is unavailable in a static archive", "AbortError"));
+    }
+    return nativeFetch.call(this, input, init);
+  };
+})();`;
+}
+
 function archivePathFromLocalReference(reference: string, pagePath: string): string | null {
   try {
     const url = new URL(reference, `http://scrawler-archive.invalid/${encodeArchivePath(pagePath)}`);
@@ -679,6 +818,47 @@ function rewriteLocalSubresourceIntegrity(
   };
   visit(document);
   return { html: serialize(document), updatedResources };
+}
+
+function findBackendDependentForms(
+  html: string,
+  pageUrl: string,
+  localPath: string
+): Array<{
+  type: "form-submission";
+  pageUrl: string;
+  localPath: string;
+  action: string | null;
+  method: string;
+  reason: "FORM_SUBMISSION_REQUIRES_ORIGINAL_BACKEND";
+}> {
+  const document = parse(html);
+  const dependencies: Array<{
+    type: "form-submission";
+    pageUrl: string;
+    localPath: string;
+    action: string | null;
+    method: string;
+    reason: "FORM_SUBMISSION_REQUIRES_ORIGINAL_BACKEND";
+  }> = [];
+  const visit = (node: DefaultTreeAdapterMap["node"]): void => {
+    if ("tagName" in node && node.tagName === "form") {
+      const action = node.attrs.find((attribute) => attribute.name === "action")?.value ?? null;
+      if (!action || !/^mailto:/i.test(action)) {
+        dependencies.push({
+          type: "form-submission",
+          pageUrl,
+          localPath,
+          action,
+          method: node.attrs.find((attribute) => attribute.name === "method")?.value.toLowerCase() ?? "get",
+          reason: "FORM_SUBMISSION_REQUIRES_ORIGINAL_BACKEND"
+        });
+      }
+    }
+    if ("childNodes" in node) node.childNodes.forEach(visit);
+  };
+  visit(document);
+  return dependencies;
 }
 
 export function rewriteCrawlPreviewHtml(
@@ -752,6 +932,7 @@ export async function createCrawlArchive(
     urls: string[];
     reason: "PAGE_PATH_CONFLICT" | "ASSET_PATH_CONFLICT" | "RESERVED_PATH_CONFLICT" | "PATH_TOO_LONG_FOR_PORTABLE_EXTRACTION";
   }> = [];
+  const runtimePageRouteConflicts: Array<{ path: string; localPaths: string[] }> = [];
   let runtimeAssetAliasesMapped = 0;
   const pageKeys = pages.map((page) => crawlPageKey(page.url));
 
@@ -772,10 +953,11 @@ export async function createCrawlArchive(
     const archiveUrl = normalizedUrl(asset.canonicalUrl || asset.url, asset.url);
     if (asset.downloadStatus === "downloaded" && storagePath && archiveUrl) {
       try {
-        const candidatePath = assetArchivePath(
+        const candidatePath = archiveAssetPath(
           archiveUrl,
           javascriptAssetUrls.has(archiveUrl) || asset.category === "script" ||
-            isJavaScriptMimeType(asset.mimeType ?? asset.browserMimeType)
+            isJavaScriptMimeType(asset.mimeType ?? asset.browserMimeType),
+          asset.mimeType ?? asset.browserMimeType
         );
         if (addFile(files, candidatePath, storagePath)) {
           archivePath = candidatePath;
@@ -863,7 +1045,7 @@ export async function createCrawlArchive(
       if (!normalized || assetPaths.has(normalized) || inventoryByUrl.has(normalized)) continue;
       try {
         const source = crawlAssetPath(artifactsPath, run.id, pageKey, normalized);
-        const archivePath = assetArchivePath(normalized, javascriptAssetUrls.has(normalized));
+        const archivePath = archiveAssetPath(normalized, javascriptAssetUrls.has(normalized));
         if (addFile(files, archivePath, source)) {
           assetPaths.set(normalized, archivePath);
           mappedAssetPaths.add(path.resolve(source));
@@ -910,6 +1092,8 @@ export async function createCrawlArchive(
     "manifest.json",
     ...pages.map((_page, index) => `screenshots/page-${String(index + 1).padStart(3, "0")}.png`)
   ]);
+  const referenceAssetPaths = new Map(assetPaths);
+  const mappedRuntimeAssetAliasPathsByUrl = new Map<string, string>();
   for (const [aliasPath, candidate] of runtimeAliasCandidates) {
     const reservedConflict = findArchivePathConflict(reservedPaths, aliasPath);
     if (reservedConflict) {
@@ -940,7 +1124,150 @@ export async function createCrawlArchive(
       continue;
     }
     files.set(aliasPath, entry);
+    for (const url of candidate.urls) {
+      if (new URL(url).pathname.startsWith("/_next/static/")) {
+        referenceAssetPaths.set(url, `/${encodeArchivePath(aliasPath)}`);
+      }
+      mappedRuntimeAssetAliasPathsByUrl.set(url, aliasPath);
+    }
     runtimeAssetAliasesMapped++;
+  }
+
+  const nextImageVariantsBySource = new Map<string, {
+    sources: Set<string>;
+    variants: Map<string, { url: string; archivePath: string; width: number }>;
+  }>();
+  for (const [url, archivePath] of assetPaths) {
+    if (!isNextImageOptimizerUrl(url)) continue;
+    const parsedUrl = new URL(url);
+    const source = parsedUrl.searchParams.get("url");
+    if (!source) continue;
+    const sourceKey = normalizedUrl(source, parsedUrl.origin) ?? source;
+    let sourceGroup = nextImageVariantsBySource.get(sourceKey);
+    if (!sourceGroup) {
+      sourceGroup = { sources: new Set(), variants: new Map() };
+      nextImageVariantsBySource.set(sourceKey, sourceGroup);
+    }
+    sourceGroup.sources.add(source);
+    sourceGroup.variants.set(url, {
+      url,
+      archivePath,
+      width: Number.parseInt(parsedUrl.searchParams.get("w") ?? "0", 10) || 0
+    });
+  }
+  const runtimeNextImageMappingsBySource = new Map<string, {
+    source: string;
+    selectedUrl: string;
+    localPath: string;
+    variants: number;
+  }>();
+  const runtimeNextImageMappingConflicts: Array<{
+    source: string;
+    localPaths: string[];
+    reason: "NEXT_IMAGE_SOURCE_MAPPING_CONFLICT";
+  }> = [];
+  const conflictedNextImageSources = new Set<string>();
+  for (const [source, sourceGroup] of nextImageVariantsBySource) {
+    const candidates = [...sourceGroup.variants.values()].sort((left, right) =>
+      right.width - left.width || left.url.localeCompare(right.url)
+    );
+    const selected = candidates[0]!;
+    const mapping = {
+      selectedUrl: selected.url,
+      localPath: `/${encodeArchivePath(selected.archivePath)}`,
+      variants: candidates.length
+    };
+    const sourceKeys = new Set([source, ...sourceGroup.sources]);
+    const resolvedSource = normalizedUrl(source, new URL(selected.url).origin);
+    if (resolvedSource) {
+      const sourceArchivePath = assetPaths.get(resolvedSource);
+      const rewrittenSourcePath = referenceAssetPaths.get(resolvedSource) ?? sourceArchivePath;
+      if (rewrittenSourcePath) {
+        sourceKeys.add(rewrittenSourcePath.startsWith("/")
+          ? rewrittenSourcePath
+          : `/${encodeArchivePath(rewrittenSourcePath)}`);
+      }
+    }
+    for (const runtimeSource of sourceKeys) {
+      if (conflictedNextImageSources.has(runtimeSource)) continue;
+      const existing = runtimeNextImageMappingsBySource.get(runtimeSource);
+      if (existing && existing.localPath !== mapping.localPath) {
+        runtimeNextImageMappingsBySource.delete(runtimeSource);
+        conflictedNextImageSources.add(runtimeSource);
+        runtimeNextImageMappingConflicts.push({
+          source: runtimeSource,
+          localPaths: [...new Set([existing.localPath, mapping.localPath])].sort(),
+          reason: "NEXT_IMAGE_SOURCE_MAPPING_CONFLICT"
+        });
+      } else {
+        runtimeNextImageMappingsBySource.set(runtimeSource, {
+          source: runtimeSource,
+          ...mapping,
+          variants: Math.max(existing?.variants ?? 0, mapping.variants)
+        });
+      }
+    }
+  }
+  const runtimeNextImageMappings = [...runtimeNextImageMappingsBySource.values()]
+    .sort((left, right) => left.source.localeCompare(right.source));
+  const runtimeImageMappingsBySource = new Map<string, string>();
+  for (const [url, archivePath] of assetPaths) {
+    const asset = inventoryByUrl.get(url);
+    if (asset?.category !== "image" && identifyAsset(url, asset?.mimeType ?? "").category !== "image") continue;
+    runtimeImageMappingsBySource.set(url, `/${encodeArchivePath(archivePath)}`);
+  }
+  for (const mapping of runtimeNextImageMappings) {
+    runtimeImageMappingsBySource.set(mapping.source, mapping.localPath);
+  }
+  const runtimeImageMappings = [...runtimeImageMappingsBySource.entries()]
+    .map(([source, localPath]) => ({ source, localPath }))
+    .sort((left, right) => left.source.localeCompare(right.source));
+
+  const runtimePageRoutesByPath = new Map<string, string>();
+  const conflictedRuntimePageRoutes = new Set<string>();
+  for (const page of pages) {
+    const sourceUrl = normalizedUrl(page.url, page.url);
+    if (!sourceUrl) continue;
+    const source = new URL(sourceUrl);
+    const localPath = `/${encodeArchivePath(page.depth === 0 ? "index.html" : pageArchivePath(sourceUrl))}`;
+    const routePaths = new Set([source.pathname, `/${encodeArchivePath(page.depth === 0 ? "index.html" : pageArchivePath(sourceUrl))}`]);
+    if (source.pathname !== "/") {
+      routePaths.add(source.pathname.endsWith("/") ? source.pathname.slice(0, -1) : `${source.pathname}/`);
+    } else {
+      routePaths.add("/index.html");
+    }
+    for (const routePath of routePaths) {
+      if (conflictedRuntimePageRoutes.has(routePath)) continue;
+      const existing = runtimePageRoutesByPath.get(routePath);
+      if (existing && existing !== localPath) {
+        runtimePageRoutesByPath.delete(routePath);
+        conflictedRuntimePageRoutes.add(routePath);
+        runtimePageRouteConflicts.push({
+          path: routePath,
+          localPaths: [...new Set([existing, localPath])].sort()
+        });
+      } else {
+        runtimePageRoutesByPath.set(routePath, localPath);
+      }
+    }
+  }
+  const runtimePageRoutes = [...runtimePageRoutesByPath.entries()]
+    .map(([sourcePath, localPath]) => ({ sourcePath, localPath }))
+    .sort((left, right) => left.sourcePath.localeCompare(right.sourcePath));
+
+  let nextImageBridgePath: string | null = null;
+  if (runtimeImageMappings.length > 0 || runtimePageRoutes.length > 0) {
+    let suffix = 0;
+    do {
+      const filename = suffix === 0
+        ? "offline-runtime-bridge.js"
+        : `offline-runtime-bridge-${suffix}.js`;
+      nextImageBridgePath = `__scrawler__/${filename}`;
+      suffix++;
+    } while (findArchivePathConflict([...files.keys(), ...reservedPaths], nextImageBridgePath));
+    files.set(nextImageBridgePath, {
+      data: strToU8(nextImageBridgeScript(runtimeImageMappings, runtimePageRoutes))
+    });
   }
 
   const unavailableAssetUrls = new Set<string>();
@@ -991,12 +1318,15 @@ export async function createCrawlArchive(
         page.url,
         pagePath,
         pagePaths,
-        assetPaths,
+        referenceAssetPaths,
         unavailableAssetUrls,
         preservedAssetUrls
       );
+      const htmlWithImageBridge = nextImageBridgePath
+        ? addNextImageBridge(rewrittenHtml, nextImageBridgePath)
+        : rewrittenHtml;
       files.set(pagePath, {
-        data: strToU8(await format(rewrittenHtml, { parser: "html", embeddedLanguageFormatting: "off" }))
+        data: strToU8(htmlWithImageBridge)
       });
       htmlPath = pagePath;
     }
@@ -1064,7 +1394,7 @@ export async function createCrawlArchive(
       const contents = new TextDecoder().decode(source);
       if (extension === ".css" || stylesheetUrls.has(url)) {
         files.set(archivePath, {
-          data: strToU8(rewriteCss(contents, sourceUrl, archivePath, pagePaths, assetPaths, new Set(), preservedAssetUrls))
+          data: strToU8(rewriteCss(contents, sourceUrl, archivePath, pagePaths, referenceAssetPaths, new Set(), preservedAssetUrls))
         });
       } else if (scriptUrls.has(url) || extension === ".js" || extension === ".mjs") {
         const imports = parseJavaScriptImports(contents);
@@ -1084,19 +1414,19 @@ export async function createCrawlArchive(
             });
           }
         }
-        const rewritten = await rewriteJavaScriptModules(contents, sourceUrl, archivePath, assetPaths, preservedAssetUrls);
+        const rewritten = await rewriteJavaScriptModules(contents, sourceUrl, archivePath, referenceAssetPaths, preservedAssetUrls);
         if (rewritten === null) {
           files.set(archivePath, {
-            data: strToU8(rewriteKnownAssetPaths(contents, sourceUrl, assetPaths, true, [], preservedAssetUrls))
+            data: strToU8(rewriteKnownAssetPaths(contents, sourceUrl, referenceAssetPaths, true, [], preservedAssetUrls))
           });
           javascriptRewriteWarnings.push({ url: sourceUrl, reason: "JAVASCRIPT_PARSE_FAILED" });
         } else {
           files.set(archivePath, { data: strToU8(rewritten) });
         }
       } else if (extension === ".m3u8") {
-        files.set(archivePath, { data: strToU8(rewriteHlsManifest(contents, url, archivePath, assetPaths)) });
+        files.set(archivePath, { data: strToU8(rewriteHlsManifest(contents, url, archivePath, referenceAssetPaths)) });
       } else {
-        files.set(archivePath, { data: strToU8(rewriteDashManifest(contents, url, archivePath, assetPaths)) });
+        files.set(archivePath, { data: strToU8(rewriteDashManifest(contents, url, archivePath, referenceAssetPaths)) });
       }
     }
   }
@@ -1120,6 +1450,12 @@ export async function createCrawlArchive(
     if (entry && !files.has(alias)) files.set(alias, entry);
   }
 
+  for (const [url, aliasPath] of mappedRuntimeAssetAliasPathsByUrl) {
+    const archivePath = assetPaths.get(url);
+    const entry = archivePath ? files.get(archivePath) : undefined;
+    if (entry) files.set(aliasPath, entry);
+  }
+
   let subresourceIntegrityUpdates = 0;
   for (const page of archivedPages) {
     if (!page.path) continue;
@@ -1133,7 +1469,7 @@ export async function createCrawlArchive(
     if (rewritten.updatedResources === 0) continue;
     subresourceIntegrityUpdates += rewritten.updatedResources;
     files.set(page.path, {
-      data: strToU8(await format(rewritten.html, { parser: "html", embeddedLanguageFormatting: "off" }))
+      data: strToU8(rewritten.html)
     });
   }
 
@@ -1149,6 +1485,24 @@ export async function createCrawlArchive(
       asset?.mimeType?.split(";")[0]?.trim().toLowerCase() === "application/wasm";
     if (isCritical && !criticalResourcesByUrl.has(url)) criticalResourcesByUrl.set(url, resource);
   }
+  for (const asset of archivedAssets) {
+    const url = normalizedUrl(asset.url, asset.url);
+    if (!url || criticalResourcesByUrl.has(url)) continue;
+    const isCritical = ["stylesheet", "script", "image", "font", "media"].includes(asset.category) ||
+      isManifestAsset(url, asset.mimeType ?? asset.browserMimeType) ||
+      path.posix.extname(new URL(url).pathname).toLowerCase() === ".wasm" ||
+      asset.mimeType?.split(";")[0]?.trim().toLowerCase() === "application/wasm";
+    if (!isCritical) continue;
+    criticalResourcesByUrl.set(url, {
+      url: asset.url,
+      path: assetPaths.get(url) ?? asset.path,
+      category: asset.category,
+      downloadStatus: asset.downloadStatus,
+      sha256: asset.sha256,
+      errorMessage: asset.errorMessage,
+      fallback: asset.fallback
+    });
+  }
   const criticalResources = [...criticalResourcesByUrl.values()];
   const conflictingAliasPaths = new Set(runtimeAssetAliasConflicts.map((conflict) => conflict.path));
   const localAssetChecks = criticalResources.map((resource) => {
@@ -1162,7 +1516,8 @@ export async function createCrawlArchive(
       asset.resourceType === "xhr" ||
       asset.initiatorType === "script"
     ));
-    const localArchivePath = observedAtRuntime && aliasPath ? aliasPath : archivePath;
+    const nextStaticChunk = new URL(url).pathname.startsWith("/_next/static/");
+    const localArchivePath = (observedAtRuntime || nextStaticChunk) && aliasPath ? aliasPath : archivePath;
     const localPath = localArchivePath
       ? `/${encodeArchivePath(localArchivePath)}`
       : sameOriginAsset
@@ -1200,6 +1555,16 @@ export async function createCrawlArchive(
       reason
     };
   });
+  const backendDependencies = archivedPages.flatMap((page) => {
+    if (!page.path) return [];
+    const entry = files.get(page.path);
+    if (!entry || !("data" in entry)) return [];
+    return findBackendDependentForms(
+      new TextDecoder().decode(entry.data),
+      page.url,
+      page.path
+    );
+  });
   const unavailableCriticalUrls = new Set(localAssetChecks
     .filter((check) => check.status !== "available")
     .map((check) => normalizedUrl(check.url, check.url))
@@ -1218,7 +1583,9 @@ export async function createCrawlArchive(
     startPageIncluded &&
     pagesWithHtml === archivedPages.length &&
     unavailableCriticalResourceCount === 0 &&
-    runtimeAssetAliasConflicts.length === 0;
+    runtimeAssetAliasConflicts.length === 0 &&
+    runtimeNextImageMappingConflicts.length === 0 &&
+    runtimePageRouteConflicts.length === 0;
 
   const assetRoot = path.resolve(artifactsPath, `${run.id}-assets`);
   const artifactsRoot = path.resolve(artifactsPath);
@@ -1262,7 +1629,8 @@ export async function createCrawlArchive(
       availableCriticalResources: criticalResources.length - unavailableCriticalResourceCount,
       unavailableCriticalResources: unavailableCriticalResourceCount,
       structuralChecksPassed,
-      unavailableRuntimeAssetPaths: runtimeAssetAliasConflicts.length,
+      unavailableRuntimeAssetPaths: runtimeAssetAliasConflicts.length + runtimeNextImageMappingConflicts.length,
+      unavailableRuntimePageRoutes: runtimePageRouteConflicts.length,
       readyForLocalBrowsing: runtimeBehaviorTested && structuralChecksPassed,
       pageLimitReached: run.pagesCrawled >= run.maxPages,
       runtimeBehaviorTested
@@ -1270,6 +1638,22 @@ export async function createCrawlArchive(
     pages: archivedPages,
     assets: archivedAssets,
     localAssetChecks,
+    backendDependencies,
+    runtimeNextImageMappings,
+    runtimeNextImageMappingConflicts,
+    runtimeImageMappings,
+    runtimePageRoutes,
+    runtimePageRouteConflicts,
+    staticServerLimitations: [
+      {
+        feature: "next-rsc-navigation",
+        reason: "Captured routes use full-page navigation because a static HTTP server cannot provide Next.js Flight/RSC responses."
+      },
+      {
+        feature: "post-requests",
+        reason: "Static HTTP servers do not process POST requests; Server Actions and telemetry endpoints remain backend-dependent."
+      }
+    ],
     subresourceIntegrity: {
       updatedResources: subresourceIntegrityUpdates
     },
@@ -1284,6 +1668,8 @@ export async function createCrawlArchive(
       "Serve the extracted directory over HTTP; index.html is the crawl's starting page, including when it redirected.",
       "Runtime JavaScript requests, authenticated content, browser storage, DRM-protected media, and uncaptured lazy resources may still require the original site.",
       "Captured same-origin static assets receive original-root aliases for runtime-composed URLs; alias collisions are listed in runtimeAssetAliases.",
+      "Next.js image-optimizer URLs are stored by their full source URL and are not given a shared /_next/image alias because query variants are distinct images.",
+      "Form submissions are not executed against a backend by this static archive; see backendDependencies. Runtime APIs may still require the original site.",
       "Structural checks do not execute the archive in a browser; runtimeBehaviorTested is false and readyForLocalBrowsing remains false.",
       "Text assets larger than 50 MiB are included, but are not recursively scanned or rewritten.",
       "Only pages discovered within the crawl's configured same-origin page and depth limits are included."
@@ -1293,7 +1679,9 @@ export async function createCrawlArchive(
   files.set("README.txt", { data: strToU8(
     "Scrawler website archive\n\n" +
     "Serve this folder over HTTP (for example: python -m http.server 8000) and open http://localhost:8000. Opening over file:// can block JavaScript modules and other browser features. The crawl's starting page is at root index.html, including when it redirected; other pages keep their original URL paths.\n" +
-    "Pages prefer the original server HTML to preserve the DOM structure expected by page scripts, except when it contains a zero-progress loading state cleared by the settled DOM or the settled DOM contains substantially more rendered content than the raw response. HTML is formatted without reformatting inline scripts, and known local references plus captured same-origin static asset root paths (including runtime-composed paths) are mapped to archived files. Data/API assets and cross-origin assets do not receive root aliases; runtime scripts may still need original APIs, authentication, or uncaptured resources.\n" +
+    "Pages prefer the original server HTML to preserve the DOM structure expected by page scripts, except when it contains a zero-progress loading state cleared by the settled DOM or the settled DOM contains substantially more rendered content than the raw response. HTML is rewritten and serialized without pretty-printing because whitespace changes can cause React hydration mismatches. Known local references and captured same-origin static asset root paths (including runtime-composed paths) are mapped to archived files. Data/API assets and cross-origin assets do not receive root aliases; runtime scripts may still need original APIs, authentication, or uncaptured resources.\n" +
+    "The offline runtime bridge maps captured image requests to local files, converts clicks on captured routes to full-page navigation, and aborts same-origin Next.js RSC prefetch requests instead of returning static-server 404s. POST requests, including Server Actions and telemetry, still require a backend and are not given fake success responses.\n" +
+    "Next.js static chunks retain their same-origin /_next/static/... URL when a safe root alias exists, preserving runtime chunk resolution. Next.js image-optimizer variants are mapped by their full URL to distinct local files; they do not share the /_next/image alias. Forms are not submitted to a fabricated offline backend and are listed in manifest.json under backendDependencies; runtime APIs may still require the original backend.\n" +
     "See manifest.json for source URLs, capture status, JavaScript rewrite warnings, runtimeAssetAliases collisions, and limitations. Archive generation performs structural checks only and does not test browser runtime behavior.\n" +
     "Use this archive only for websites you own or are authorized to archive.\n"
   ) });
