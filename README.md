@@ -47,3 +47,5 @@ The root `test` script runs the API suite; run the web workspace test command se
 SQLite is the source of truth (`apps/api/data/scrawler.db` by default); crawl artifacts are stored under `apps/api/data/artifacts`. Override these with `DATABASE_PATH` and `ARTIFACTS_PATH`. The API binds to loopback by default. Public HTTP(S) destinations are resolved, checked against private/special-use ranges, and connected to using the validated IP; redirects are manually revalidated and bounded. These controls are not a substitute for OS-level egress isolation or a hardened browser sandbox.
 
 See [docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md) for routes and [docs/TESTING_STRATEGY.md](docs/TESTING_STRATEGY.md) for measured coverage and gaps.
+
+#repp
