@@ -360,10 +360,10 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
       >
       {activeTab === "overview" && (
         <div className="stack-lg">
-          <section className="metrics" aria-label="Project summary">
+          <section className="project-summary-grid" aria-label="Project summary">
             <article>
               <span>Project status</span>
-              <strong className="capitalize">{project.status}</strong>
+              <strong className={`status ${project.status}`}>{project.status}</strong>
               <small>Updated {new Date(project.updatedAt).toLocaleDateString()}</small>
             </article>
             <article>
