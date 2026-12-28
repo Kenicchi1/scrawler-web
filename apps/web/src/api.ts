@@ -178,7 +178,7 @@ export async function generateAnalysis(id: string): Promise<AnalysisReport> {
 
 export async function getAnalysis(id: string): Promise<AnalysisReport | null> {
   const response = await fetch(`/api/crawl-runs/${id}/analysis`);
-  if (response.status === 404) return null;
+  if (response.status === 204 || response.status === 404) return null;
   if (!response.ok) throw new Error("Could not load analysis");
   return (await response.json() as { report: AnalysisReport }).report;
 }

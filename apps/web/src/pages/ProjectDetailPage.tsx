@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { ChevronDown, ChevronRight, Download, Globe2, Play, Square, Trash2, Wrench } from "lucide-react";
+import { crawlArchiveFilename } from "@extractor/shared";
 import type {
   AnalysisReport,
   CrawledPage,
@@ -210,12 +211,12 @@ export function ProjectDetailPage({ onProjectLoaded }: ProjectDetailPageProps) {
   }
 
   async function handleDownloadArchive() {
-    if (!selected) return;
+    if (!selected || !project) return;
     const runId = selected.run.id;
-    const filename = `scrawler-crawl-${runId}.zip`;
     setError("");
     setDownloadingArchive(true);
     try {
+      const filename = crawlArchiveFilename(project.targetUrl);
       const pickerWindow = window as SaveFilePickerWindow;
       if (pickerWindow.showSaveFilePicker) {
         const fileHandle = await pickerWindow.showSaveFilePicker({ suggestedName: filename });

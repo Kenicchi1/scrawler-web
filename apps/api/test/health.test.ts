@@ -8,6 +8,7 @@ import { unzipSync, strFromU8 } from "fflate";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { chromium, type Page } from "playwright";
+import { crawlArchiveFilename } from "@extractor/shared";
 import { buildServer } from "../src/index.js";
 import { Database } from "../src/database.js";
 import {
@@ -119,6 +120,24 @@ test("health endpoint reports a connected database", async () => {
   await server.close();
   fs.rmSync(directory, { recursive: true, force: true });
 });
+
+test("analysis endpoint returns no content until a report exists", async () => {
+  const { server, database, directory } = createTestServer();
+  const project = database.createProject({ name: "Analysis pending", targetUrl: "https://example.com/" });
+  const run = database.createCrawlRun(project.id, 1, 0);
+
+  try {
+    const empty = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/analysis` });
+    const missing = await server.inject({ method: "GET", url: "/api/crawl-runs/missing/analysis" });
+    assert.equal(empty.statusCode, 204);
+    assert.equal(empty.body, "");
+    assert.equal(missing.statusCode, 404);
+  } finally {
+    await server.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("persists crawl errors on failed pages", () => {
   const { database, directory } = createTestServer();
   const project = database.createProject({ name: "Failed page", targetUrl: "https://example.com/" });
@@ -673,6 +692,28 @@ test("pinned public HTTP keeps the hostname while connecting to the validated ad
   }
 
   await assert.rejects(fetchPublicHttp("http://127.0.0.1/"), /PRIVATE_NETWORK_BLOCKED/);
+});
+
+test("pinned public HTTP rejects upstream statuses outside the Fetch response range", async () => {
+  const fixture = http.createServer((_request, response) => {
+    response.writeHead(600, "Nonstandard status");
+    response.end("invalid upstream status");
+  });
+  await new Promise<void>((resolve) => fixture.listen(0, "127.0.0.1", resolve));
+  const port = (fixture.address() as { port: number }).port;
+
+  try {
+    await assert.rejects(
+      requestPinnedPublicHttp({
+        url: new URL(`http://invalid-status.example:${port}/`),
+        address: "127.0.0.1",
+        family: 4
+      }),
+      /INVALID_UPSTREAM_HTTP_STATUS:600/
+    );
+  } finally {
+    await new Promise<void>((resolve, reject) => fixture.close((error) => error ? reject(error) : resolve()));
+  }
 });
 
 test("pinned public HTTP tries all validated DNS addresses", async () => {
@@ -1468,7 +1509,7 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
   const response = await server.inject({ method: "GET", url: `/api/crawl-runs/${run.id}/archive.zip` });
   assert.equal(response.statusCode, 200);
   assert.match(response.headers["content-type"] ?? "", /application\/zip/);
-  assert.match(response.headers["content-disposition"] ?? "", /attachment/);
+  assert.equal(response.headers["content-disposition"], 'attachment; filename="example.zip"');
   const contents = unzipSync(new Uint8Array(response.rawPayload));
   const rootPage = strFromU8(contents["index.html"]!);
   assert.doesNotMatch(rootPage, /\n {2,}/, "archive HTML must not be pretty-printed");
@@ -1574,6 +1615,13 @@ test("completed crawl archives include page snapshots, screenshots, assets, and 
 
   await server.close();
   fs.rmSync(directory, { recursive: true, force: true });
+});
+
+test("crawl archive filenames omit www and the domain suffix", () => {
+  assert.equal(crawlArchiveFilename("https://www.askane.agency/"), "askane.zip");
+  assert.equal(crawlArchiveFilename("http://www.example.id:8080/about"), "example.zip");
+  assert.equal(crawlArchiveFilename("https://shop.example.co.id/"), "shop.zip");
+  assert.equal(crawlArchiveFilename("https://8.8.8.8/"), "8.8.8.8.zip");
 });
 
 test("crawl archive remaps oversized URL paths to portable names and rewrites references", async () => {

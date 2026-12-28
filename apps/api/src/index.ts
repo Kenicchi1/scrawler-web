@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import cors from "@fastify/cors";
 import { config } from "./config.js";
 import { Database } from "./database.js";
+import { crawlArchiveFilename } from "@extractor/shared";
 import type {
   AssetCategory,
   AssetDownloadStatus,
@@ -948,6 +949,10 @@ export function buildServer(database = new Database(config.databasePath), artifa
     if (run.status === "pending" || run.status === "running") {
       return reply.code(409).send({ error: { code: "RUN_IN_PROGRESS", message: "Wait for the crawl to finish before exporting its archive" } });
     }
+    const project = database.getProject(run.projectId);
+    if (!project) {
+      return reply.code(404).send({ error: { code: "PROJECT_NOT_FOUND", message: "Crawl project not found" } });
+    }
     const archive = await createCrawlArchive(
       run,
       database.listCrawledPages(run.id),
@@ -957,7 +962,7 @@ export function buildServer(database = new Database(config.databasePath), artifa
     );
     reply
       .header("Content-Type", "application/zip")
-      .header("Content-Disposition", `attachment; filename="scrawler-crawl-${run.id}.zip"`);
+      .header("Content-Disposition", `attachment; filename="${crawlArchiveFilename(project.targetUrl)}"`);
     return reply.send(archive);
   });
 
@@ -1081,10 +1086,11 @@ export function buildServer(database = new Database(config.databasePath), artifa
   });
 
   app.get<{ Params: { id: string } }>("/api/crawl-runs/:id/analysis", async (request, reply) => {
-    const report = database.getAnalysisReport(request.params.id);
-    if (!report) {
-      return reply.code(404).send({ error: { code: "ANALYSIS_NOT_FOUND", message: "No analysis report exists for this crawl run" } });
+    if (!database.getCrawlRun(request.params.id)) {
+      return reply.code(404).send({ error: { code: "CRAWL_RUN_NOT_FOUND", message: "Crawl run not found" } });
     }
+    const report = database.getAnalysisReport(request.params.id);
+    if (!report) return reply.code(204).send();
     return { report };
   });
 

@@ -174,6 +174,13 @@ export function requestPinnedPublicHttp(
         }
       };
       const handleResponse = (incoming: http.IncomingMessage) => {
+        const status = incoming.statusCode;
+        if (status === undefined || !Number.isInteger(status) || status < 200 || status > 599) {
+          incoming.destroy();
+          reject(new Error(`INVALID_UPSTREAM_HTTP_STATUS:${status ?? "missing"}`));
+          return;
+        }
+
         const responseHeaders = new Headers();
         for (const [name, value] of Object.entries(incoming.headers)) {
           if (value === undefined) continue;
@@ -183,7 +190,6 @@ export function requestPinnedPublicHttp(
             responseHeaders.append(name, value);
           }
         }
-        const status = incoming.statusCode ?? 502;
         const hasBody = method.toUpperCase() !== "HEAD" && status !== 204 && status !== 205 && status !== 304;
         const body = hasBody
           ? new ReadableStream<Uint8Array>({

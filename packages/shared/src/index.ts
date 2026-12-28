@@ -324,3 +324,15 @@ export interface LocalAuthStatus {
   externalAuthentication: false;
   rbac: false;
 }
+
+export function crawlArchiveFilename(targetUrl: string): string {
+  const hostname = new URL(targetUrl).hostname.toLowerCase().replace(/^www\./, "");
+  const label = hostname.startsWith("[") && hostname.endsWith("]")
+    ? `ipv6-${hostname.slice(1, -1).replace(/:/g, "-")}`
+    : /^\d+(?:\.\d+){3}$/.test(hostname)
+      ? hostname
+      : hostname.split(".")[0] ?? "";
+  const safeLabel = label.replace(/[^a-z0-9.-]/g, "-").replace(/^[.-]+|[.-]+$/g, "");
+  if (!safeLabel) throw new Error("INVALID_CRAWL_TARGET_HOST");
+  return `${/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(safeLabel) ? `site-${safeLabel}` : safeLabel}.zip`;
+}
