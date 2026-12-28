@@ -308,6 +308,12 @@ export async function getPlatformStatus(): Promise<PlatformStatus> {
   return (await response.json() as { status: PlatformStatus }).status;
 }
 
+export async function getHealth(): Promise<{ status: string; database: string; timestamp: string }> {
+  const response = await fetch("/api/health");
+  if (!response.ok) throw new Error(`Could not check API health (HTTP ${response.status})`);
+  return await response.json() as { status: string; database: string; timestamp: string };
+}
+
 export async function getNotifications(): Promise<Notification[]> {
   const response = await fetch("/api/notifications");
   if (!response.ok) throw new Error("Could not load notifications");

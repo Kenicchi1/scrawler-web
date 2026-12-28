@@ -1,13 +1,18 @@
 import { createContext, useContext, useEffect, useState } from "react";
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import {
+  Activity,
   Boxes,
+  Database,
   FolderKanban,
   Globe2,
   LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  Radio,
+  RefreshCw,
+  Server,
   Sparkles,
   Trash2
 } from "lucide-react";
@@ -18,6 +23,7 @@ import {
   deleteProject,
   getAiStatus,
   getAiTasks,
+  getHealth,
   getLocalAuth,
   getPlatformStatus,
   getProjects
@@ -143,9 +149,12 @@ function Dashboard() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [health, setHealth] = useState<{ status: string; database: string; timestamp: string } | null>(null);
+  const [healthError, setHealthError] = useState("");
+  const [healthCheckedAt, setHealthCheckedAt] = useState<Date | null>(null);
 
-  async function refresh() {
-    setLoading(true);
+  async function refresh(showLoading = true) {
+    if (showLoading) setLoading(true);
     setError("");
     try {
       const [loadedProjects, loadedStatus] = await Promise.all([getProjects(), getPlatformStatus()]);
@@ -154,22 +163,77 @@ function Dashboard() {
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load overview");
     } finally {
-      setLoading(false);
+      if (showLoading) setLoading(false);
     }
   }
 
-  useEffect(() => { void refresh(); }, []);
+  async function refreshHealth() {
+    try {
+      setHealth(await getHealth());
+      setHealthError("");
+    } catch (requestError) {
+      setHealth(null);
+      setHealthError(requestError instanceof Error ? requestError.message : "Health check failed");
+    } finally {
+      setHealthCheckedAt(new Date());
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+    const interval = window.setInterval(() => { void refresh(false); }, 15000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    const check = async () => {
+      try {
+        const result = await getHealth();
+        if (active) {
+          setHealth(result);
+          setHealthError("");
+        }
+      } catch (requestError) {
+        if (active) {
+          setHealth(null);
+          setHealthError(requestError instanceof Error ? requestError.message : "Health check failed");
+        }
+      } finally {
+        if (active) setHealthCheckedAt(new Date());
+      }
+    };
+
+    void check();
+    const interval = window.setInterval(() => { void check(); }, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, []);
+
+  const activeCrawls = projects.filter((project) =>
+    ["pending", "running", "crawling"].includes(project.latestCrawl?.status ?? project.status)
+  );
+  const apiOnline = health?.status === "ok";
+  const databaseOnline = health?.database === "connected";
 
   return (
     <div className="page">
       <div className="page-heading">
         <div>
-          <p className="eyebrow">Workspace</p>
+          <p className="eyebrow mono">SCrawler / Local node</p>
           <h1>Overview</h1>
+          <p className="dashboard-subtitle">Crawler status and recent project activity.</p>
         </div>
-        <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
-          <Plus size={17} /> New project
-        </button>
+        <div className="dashboard-heading-actions">
+          <button type="button" className="secondary-button" onClick={() => { void refresh(false); void refreshHealth(); }}>
+            <RefreshCw size={15} /> Refresh
+          </button>
+          <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
+            <Plus size={17} /> New project
+          </button>
+        </div>
       </div>
 
       {error && <div className="notice error" role="alert">{error}</div>}
@@ -205,28 +269,89 @@ function Dashboard() {
 
       {!loading && (
         <section className="metrics" aria-label="Workspace metrics">
-        <article>
-          <span>Projects</span>
-          <strong>{loading ? "—" : platformStatus?.projects ?? projects.length}</strong>
-          <small>Stored locally</small>
-        </article>
-        <article>
-          <span>Crawl runs</span>
-          <strong>{loading ? "—" : platformStatus?.crawlRuns ?? 0}</strong>
-          <small>Persisted runs</small>
-        </article>
-        <article>
-          <span>Reconstructions</span>
-          <strong>{loading ? "—" : platformStatus?.reconstructionRuns ?? 0}</strong>
-          <small>Starter projects</small>
-        </article>
-        <article>
-          <span>Validations</span>
-          <strong>{loading ? "—" : platformStatus?.validationRuns ?? 0}</strong>
-          <small>Recorded checks</small>
-        </article>
-      </section>
+          <article>
+            <span>Projects</span>
+            <strong>{platformStatus?.projects ?? projects.length}</strong>
+            <small>Stored locally</small>
+          </article>
+          <article>
+            <span>Crawl runs</span>
+            <strong>{platformStatus?.crawlRuns ?? 0}</strong>
+            <small>Persisted runs</small>
+          </article>
+          <article>
+            <span>Reconstructions</span>
+            <strong>{platformStatus?.reconstructionRuns ?? 0}</strong>
+            <small>Starter projects</small>
+          </article>
+          <article>
+            <span>Validations</span>
+            <strong>{platformStatus?.validationRuns ?? 0}</strong>
+            <small>Recorded checks</small>
+          </article>
+        </section>
       )}
+
+      <div className="dashboard-monitor-grid">
+        <section className="panel monitor-panel" aria-label="Local service status">
+          <div className="panel-heading">
+            <h2><Server size={15} /> Service checks</h2>
+            <span className="mono monitor-updated">
+              {healthCheckedAt ? `Checked ${healthCheckedAt.toLocaleTimeString()}` : "Checking…"}
+            </span>
+          </div>
+          <div className="service-check-list">
+            <div className="service-check-row">
+              <span className="service-check-name"><Activity size={15} /> API</span>
+              <span className={`service-state ${apiOnline ? "online" : health ? "offline" : "unknown"}`}>
+                <i aria-hidden="true" /> {apiOnline ? "Online" : health ? "Issue" : healthError ? "No response" : "Checking"}
+              </span>
+            </div>
+            <div className="service-check-row">
+              <span className="service-check-name"><Database size={15} /> Database</span>
+              <span className={`service-state ${databaseOnline ? "online" : health ? "offline" : "unknown"}`}>
+                <i aria-hidden="true" /> {databaseOnline ? "Connected" : health ? "Issue" : healthError ? "No response" : "Checking"}
+              </span>
+            </div>
+          </div>
+          {healthError && <p className="service-check-error" role="status">{healthError}</p>}
+        </section>
+
+        <section className="panel monitor-panel" aria-label="Active crawl queue">
+          <div className="panel-heading">
+            <h2><Radio size={15} /> Crawl queue</h2>
+            <span className="queue-count mono">{activeCrawls.length.toString().padStart(2, "0")} active</span>
+          </div>
+          {loading ? (
+            <div className="empty-row">Loading crawl status…</div>
+          ) : activeCrawls.length === 0 ? (
+            <div className="queue-idle">
+              <span className="queue-idle-indicator" aria-hidden="true" />
+              <span>No crawls running right now.</span>
+            </div>
+          ) : (
+            <div className="crawl-queue-list">
+              {activeCrawls.slice(0, 4).map((project) => {
+                const crawl = project.latestCrawl;
+                const maxPages = crawl?.maxPages ?? 0;
+                const pagesCrawled = crawl?.pagesCrawled ?? 0;
+                const progress = maxPages > 0 ? Math.min(100, Math.round((pagesCrawled / maxPages) * 100)) : 0;
+                return (
+                  <Link className="crawl-queue-item" key={project.id} to={`/projects/${project.id}`}>
+                    <span className="crawl-queue-title">
+                      <strong>{project.name}</strong>
+                      <small className="mono">{crawl ? `${pagesCrawled} / ${maxPages} pages` : "Preparing crawl"}</small>
+                    </span>
+                    <span className="crawl-progress-track" role="progressbar" aria-label={`${project.name} pages crawled`} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
+                      <span style={{ width: `${progress}%` }} />
+                    </span>
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      </div>
 
       <div className="dashboard-grid">
         <section className="panel">
