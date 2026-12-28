@@ -1,20 +1,22 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import {
   Activity,
-  Boxes,
   Database,
   FolderKanban,
   Globe2,
+  HardDrive,
   LayoutDashboard,
+  Menu,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Radio,
   RefreshCw,
-  Server,
   Sparkles,
-  Trash2
+  Terminal,
+  Trash2,
+  X
 } from "lucide-react";
 import type { AiProviderStatus, AiTask, LocalAuthStatus, PlatformStatus, Project } from "@extractor/shared";
 import {
@@ -46,27 +48,33 @@ const TopbarContext = createContext<TopbarContextValue>({
 
 function AppLayout({ children }: { children: React.ReactNode }) {
   const [collapsed, setCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [projectTitle, setProjectTitle] = useState<string | null>(null);
   const location = useLocation();
 
   useEffect(() => {
+    setMobileMenuOpen(false);
     if (!location.pathname.startsWith("/projects/")) {
       setProjectTitle(null);
     }
   }, [location.pathname]);
 
   let topbarTitle = "Overview";
-  let breadcrumb: Array<{ label: string; to?: string }> = [{ label: "Workspace" }];
-  let topbarAction: React.ReactNode = (
-    <Link className="secondary-button topbar-cta" to="/projects/new">
-      <Plus size={15} />
-      <span>New project</span>
-    </Link>
-  );
+  let breadcrumb: Array<{ label: string; to?: string }> = [
+    { label: "Workspace", to: "/" },
+    { label: "Overview" }
+  ];
+  let topbarAction: React.ReactNode = null;
 
   if (location.pathname === "/projects") {
     topbarTitle = "Projects";
     breadcrumb = [{ label: "Workspace", to: "/" }, { label: "Projects" }];
+    topbarAction = (
+      <Link className="secondary-button topbar-cta" to="/projects/new">
+        <Plus size={15} />
+        <span>New project</span>
+      </Link>
+    );
   } else if (location.pathname === "/projects/new") {
     topbarTitle = "New project";
     breadcrumb = [{ label: "Projects", to: "/projects" }, { label: "New project" }];
@@ -91,25 +99,30 @@ function AppLayout({ children }: { children: React.ReactNode }) {
 
   return (
     <TopbarContext.Provider value={{ projectTitle, setProjectTitle }}>
-      <div className={collapsed ? "app-shell collapsed" : "app-shell"}>
+      <div className={`app-shell${collapsed ? " collapsed" : ""}${mobileMenuOpen ? " mobile-menu-open" : ""}`}>
         <aside className="sidebar">
-          <Link className="brand" to="/" aria-label="Scrawler overview">
-            <span className="brand-name">Scrawler</span>
+          <Link className="brand" to="/" aria-label="Scrawler overview" onClick={() => setMobileMenuOpen(false)}>
+            <span className="brand-mark"><Terminal size={16} aria-hidden="true" /></span>
+            <span className="brand-name">SCrawler</span>
           </Link>
-          <nav className="main-nav" aria-label="Main navigation">
-            <NavLink to="/" end title="Overview" aria-label="Overview">
+          <nav className="main-nav" id="primary-navigation" aria-label="Main navigation">
+            <NavLink to="/" end title="Overview" aria-label="Overview" onClick={() => setMobileMenuOpen(false)}>
               <LayoutDashboard size={18} />
               <span>Overview</span>
             </NavLink>
-            <NavLink to="/projects" title="Projects" aria-label="Projects">
+            <NavLink to="/projects" title="Projects" aria-label="Projects" onClick={() => setMobileMenuOpen(false)}>
               <FolderKanban size={18} />
               <span>Projects</span>
             </NavLink>
-            <NavLink to="/settings" title="AI Configuration" aria-label="AI Configuration">
+            <NavLink to="/settings" title="AI Configuration" aria-label="AI Configuration" onClick={() => setMobileMenuOpen(false)}>
               <Sparkles size={18} />
               <span>AI Configuration</span>
             </NavLink>
           </nav>
+          <div className="sidebar-node">
+            <HardDrive size={16} aria-hidden="true" />
+            <span><strong>Local node</strong><small>This machine</small></span>
+          </div>
           <button
             type="button"
             className="collapse-button"
@@ -120,8 +133,32 @@ function AppLayout({ children }: { children: React.ReactNode }) {
             {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
           </button>
         </aside>
+        {mobileMenuOpen && (
+          <button
+            type="button"
+            className="mobile-menu-backdrop"
+            aria-label="Close navigation menu"
+            onClick={() => setMobileMenuOpen(false)}
+          />
+        )}
         <div className="workspace">
           <header className="topbar">
+            <div className="mobile-topbar-controls">
+              <Link className="mobile-brand" to="/" aria-label="SCrawler overview" onClick={() => setMobileMenuOpen(false)}>
+                <span className="brand-mark"><Terminal size={16} aria-hidden="true" /></span>
+                <span>SCrawler</span>
+              </Link>
+              <button
+                type="button"
+                className="mobile-menu-toggle"
+                aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
+                aria-controls="primary-navigation"
+                aria-expanded={mobileMenuOpen}
+                onClick={() => setMobileMenuOpen((open) => !open)}
+              >
+                {mobileMenuOpen ? <X size={18} /> : <Menu size={18} />}
+              </button>
+            </div>
             <div className="topbar-context">
               <nav className="topbar-breadcrumb" aria-label="Breadcrumb">
                 {breadcrumb.map((item, index) => (
@@ -147,27 +184,41 @@ function Dashboard() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [platformStatus, setPlatformStatus] = useState<PlatformStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [hasLoadedData, setHasLoadedData] = useState(false);
   const [error, setError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
   const [health, setHealth] = useState<{ status: string; database: string; timestamp: string } | null>(null);
   const [healthError, setHealthError] = useState("");
   const [healthCheckedAt, setHealthCheckedAt] = useState<Date | null>(null);
+  const dataRequestInFlight = useRef(false);
+  const healthRequestInFlight = useRef(false);
 
-  async function refresh(showLoading = true) {
+  async function refresh(showLoading = true, manual = false) {
+    if (dataRequestInFlight.current) return;
+    dataRequestInFlight.current = true;
     if (showLoading) setLoading(true);
-    setError("");
+    if (manual) setRefreshing(true);
     try {
       const [loadedProjects, loadedStatus] = await Promise.all([getProjects(), getPlatformStatus()]);
       setProjects(loadedProjects);
       setPlatformStatus(loadedStatus);
+      setHasLoadedData(true);
+      setLastUpdatedAt(new Date());
+      setError("");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load overview");
     } finally {
       if (showLoading) setLoading(false);
+      if (manual) setRefreshing(false);
+      dataRequestInFlight.current = false;
     }
   }
 
   async function refreshHealth() {
+    if (healthRequestInFlight.current) return;
+    healthRequestInFlight.current = true;
     try {
       setHealth(await getHealth());
       setHealthError("");
@@ -176,6 +227,7 @@ function Dashboard() {
       setHealthError(requestError instanceof Error ? requestError.message : "Health check failed");
     } finally {
       setHealthCheckedAt(new Date());
+      healthRequestInFlight.current = false;
     }
   }
 
@@ -186,228 +238,238 @@ function Dashboard() {
   }, []);
 
   useEffect(() => {
-    let active = true;
-    const check = async () => {
-      try {
-        const result = await getHealth();
-        if (active) {
-          setHealth(result);
-          setHealthError("");
-        }
-      } catch (requestError) {
-        if (active) {
-          setHealth(null);
-          setHealthError(requestError instanceof Error ? requestError.message : "Health check failed");
-        }
-      } finally {
-        if (active) setHealthCheckedAt(new Date());
-      }
-    };
-
-    void check();
-    const interval = window.setInterval(() => { void check(); }, 15000);
-    return () => {
-      active = false;
-      window.clearInterval(interval);
-    };
+    void refreshHealth();
+    const interval = window.setInterval(() => { void refreshHealth(); }, 15000);
+    return () => window.clearInterval(interval);
   }, []);
 
-  const activeCrawls = projects.filter((project) =>
-    ["pending", "running", "crawling"].includes(project.latestCrawl?.status ?? project.status)
-  );
-  const apiOnline = health?.status === "ok";
-  const databaseOnline = health?.database === "connected";
+  const crawlStatusFor = (project: Project) => project.latestCrawl?.status ?? project.status;
+  const activeCrawls = hasLoadedData
+    ? projects.filter((project) => ["pending", "running", "crawling"].includes(crawlStatusFor(project)))
+    : [];
+  const apiState = !healthCheckedAt
+    ? "Checking"
+    : health
+      ? health.status === "ok" ? "Healthy" : "Issue"
+      : "No response";
+  const databaseState = !healthCheckedAt
+    ? "Checking"
+    : health
+      ? health.database === "connected" ? "Healthy" : "Issue"
+      : "No response";
+  const healthProblems = [
+    healthError,
+    health && health.status !== "ok" ? `API reports status "${health.status}".` : "",
+    health && health.database !== "connected" ? `Database reports status "${health.database}".` : ""
+  ].filter(Boolean);
+  const hostnameFor = (targetUrl: string) => {
+    try {
+      return new URL(targetUrl).hostname;
+    } catch {
+      return targetUrl;
+    }
+  };
+  const statusLabel = (status: string) => {
+    if (status === "crawling" || status === "running") return "Running";
+    return status.charAt(0).toUpperCase() + status.slice(1);
+  };
 
   return (
-    <div className="page">
+    <div className="page dashboard-page">
       <div className="page-heading">
         <div>
-          <p className="eyebrow mono">SCrawler / Local node</p>
           <h1>Overview</h1>
-          <p className="dashboard-subtitle">Crawler status and recent project activity.</p>
+          <p className="dashboard-subtitle">Monitor crawls and pick up recent projects.</p>
         </div>
         <div className="dashboard-heading-actions">
-          <button type="button" className="secondary-button" onClick={() => { void refresh(false); void refreshHealth(); }}>
-            <RefreshCw size={15} /> Refresh
-          </button>
           <button type="button" className="primary-button" onClick={() => setCreateOpen(true)}>
             <Plus size={17} /> New project
           </button>
         </div>
       </div>
 
-      {error && <div className="notice error" role="alert">{error}</div>}
+      <section className="service-strip" aria-label="Local service status">
+        <div className="service-strip-item">
+          <Activity size={16} aria-hidden="true" />
+          <span className="service-strip-label">API</span>
+          <strong className={`service-state ${apiState === "Healthy" ? "healthy" : apiState === "Issue" ? "issue" : "unknown"}`}>
+            {apiState}
+          </strong>
+        </div>
+        <div className="service-strip-item">
+          <Database size={16} aria-hidden="true" />
+          <span className="service-strip-label">Database</span>
+          <strong className={`service-state ${databaseState === "Healthy" ? "healthy" : databaseState === "Issue" ? "issue" : "unknown"}`}>
+            {databaseState}
+          </strong>
+        </div>
+        <div className="service-strip-checked">
+          <span>Last check</span>
+          <strong className="mono">{healthCheckedAt ? healthCheckedAt.toLocaleTimeString() : "Waiting for check"}</strong>
+        </div>
+        <button
+          type="button"
+          className="secondary-button service-refresh"
+          disabled={refreshing}
+          onClick={() => {
+            void refresh(false, true);
+            void refreshHealth();
+          }}
+        >
+          <RefreshCw size={15} aria-hidden="true" />
+          {refreshing ? "Refreshing…" : "Refresh"}
+        </button>
+        {healthProblems.length > 0 && (
+          <p className="service-strip-problem" role="status">{healthProblems.join(" ")}</p>
+        )}
+      </section>
 
-      {loading && (
-        <div className="stack-lg">
-          <section className="metrics" aria-label="Workspace metrics">
-            <article><span className="skeleton-wide" /></article>
-            <article><span className="skeleton-wide" /></article>
-            <article><span className="skeleton-wide" /></article>
-            <article><span className="skeleton-wide" /></article>
-          </section>
-          <div className="dashboard-grid">
-            <section className="panel">
-              <div className="panel-heading"><h2>Recent projects</h2></div>
-              <div className="skeleton-list">
-                <div className="skeleton-row" style={{ height: "64px" }} />
-                <div className="skeleton-row" style={{ height: "64px" }} />
-                <div className="skeleton-row" style={{ height: "64px" }} />
-              </div>
-            </section>
-            <section className="panel">
-              <div className="panel-heading"><h2>Quick actions</h2></div>
-              <div className="skeleton-list">
-                <div className="skeleton-row" style={{ height: "42px" }} />
-                <div className="skeleton-row" style={{ height: "42px" }} />
-                <div className="skeleton-row" style={{ height: "42px" }} />
-              </div>
-            </section>
-          </div>
+      {error && (
+        <div className="notice error dashboard-data-error" role="alert">
+          {hasLoadedData
+            ? `Dashboard refresh failed; showing the last successful data. ${error}`
+            : `Dashboard data could not be loaded. ${error}`}
         </div>
       )}
 
-      {!loading && (
-        <section className="metrics" aria-label="Workspace metrics">
-          <article>
-            <span>Projects</span>
-            <strong>{platformStatus?.projects ?? projects.length}</strong>
-            <small>Stored locally</small>
-          </article>
-          <article>
-            <span>Crawl runs</span>
-            <strong>{platformStatus?.crawlRuns ?? 0}</strong>
-            <small>Persisted runs</small>
-          </article>
-          <article>
-            <span>Reconstructions</span>
-            <strong>{platformStatus?.reconstructionRuns ?? 0}</strong>
-            <small>Starter projects</small>
-          </article>
-          <article>
-            <span>Validations</span>
-            <strong>{platformStatus?.validationRuns ?? 0}</strong>
-            <small>Recorded checks</small>
-          </article>
-        </section>
-      )}
-
-      <div className="dashboard-monitor-grid">
-        <section className="panel monitor-panel" aria-label="Local service status">
-          <div className="panel-heading">
-            <h2><Server size={15} /> Service checks</h2>
-            <span className="mono monitor-updated">
-              {healthCheckedAt ? `Checked ${healthCheckedAt.toLocaleTimeString()}` : "Checking…"}
-            </span>
-          </div>
-          <div className="service-check-list">
-            <div className="service-check-row">
-              <span className="service-check-name"><Activity size={15} /> API</span>
-              <span className={`service-state ${apiOnline ? "online" : health ? "offline" : "unknown"}`}>
-                <i aria-hidden="true" /> {apiOnline ? "Online" : health ? "Issue" : healthError ? "No response" : "Checking"}
+      <section
+        className={`panel crawl-queue-panel${hasLoadedData && activeCrawls.length === 0 ? " is-idle" : ""}`}
+        aria-label="Crawl queue"
+      >
+        {hasLoadedData && activeCrawls.length === 0 ? (
+          <div className="queue-idle">No crawls running right now.</div>
+        ) : (
+          <>
+            <div className="panel-heading">
+              <h2><Radio size={16} aria-hidden="true" /> Crawl queue</h2>
+              <span className="queue-count mono">
+                {hasLoadedData ? `${activeCrawls.length} active` : "— active"}
               </span>
             </div>
-            <div className="service-check-row">
-              <span className="service-check-name"><Database size={15} /> Database</span>
-              <span className={`service-state ${databaseOnline ? "online" : health ? "offline" : "unknown"}`}>
-                <i aria-hidden="true" /> {databaseOnline ? "Connected" : health ? "Issue" : healthError ? "No response" : "Checking"}
-              </span>
-            </div>
-          </div>
-          {healthError && <p className="service-check-error" role="status">{healthError}</p>}
-        </section>
+            {!hasLoadedData ? (
+              <div className="queue-load-state">
+                {loading ? "Loading crawl status…" : "Crawl status unavailable until project data loads."}
+              </div>
+            ) : (
+              <div className="crawl-queue-list">
+                {activeCrawls.map((project) => {
+                  const crawl = project.latestCrawl;
+                  const maxPages = crawl?.maxPages ?? 0;
+                  const pagesCrawled = crawl?.pagesCrawled ?? 0;
+                  const canShowPageMeter = Boolean(crawl && maxPages > 0);
+                  const meterValue = Math.min(maxPages, Math.max(0, pagesCrawled));
+                  return (
+                    <Link className="crawl-queue-item" key={project.id} to={`/projects/${project.id}`}>
+                      <span className="crawl-queue-project">
+                        <strong>{project.name}</strong>
+                        <small className="mono">{hostnameFor(project.targetUrl)}</small>
+                      </span>
+                      <span className={`status ${crawlStatusFor(project)}`}>
+                        {statusLabel(crawlStatusFor(project))}
+                      </span>
+                      <span className="crawl-queue-count">
+                        {canShowPageMeter
+                          ? `${pagesCrawled} pages captured · Limit: ${maxPages} pages`
+                          : "Page limit not available"}
+                      </span>
+                      {canShowPageMeter && (
+                        <span
+                          className="crawl-page-meter"
+                          role="meter"
+                          aria-label={`${project.name}: pages captured`}
+                          aria-valuenow={meterValue}
+                          aria-valuemin={0}
+                          aria-valuemax={maxPages}
+                        >
+                          <span style={{ width: `${(meterValue / maxPages) * 100}%` }} />
+                        </span>
+                      )}
+                    </Link>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+      </section>
 
-        <section className="panel monitor-panel" aria-label="Active crawl queue">
-          <div className="panel-heading">
-            <h2><Radio size={15} /> Crawl queue</h2>
-            <span className="queue-count mono">{activeCrawls.length.toString().padStart(2, "0")} active</span>
-          </div>
-          {loading ? (
-            <div className="empty-row">Loading crawl status…</div>
-          ) : activeCrawls.length === 0 ? (
-            <div className="queue-idle">
-              <span className="queue-idle-indicator" aria-hidden="true" />
-              <span>No crawls running right now.</span>
+      <section className="panel recent-projects-panel" aria-label="Recent projects">
+        <div className="panel-heading">
+          <h2>Recent projects</h2>
+          <Link className="text-button" to="/projects">View all</Link>
+        </div>
+        {loading && !hasLoadedData ? (
+          <div className="empty-row">Loading projects…</div>
+        ) : !hasLoadedData ? (
+          <div className="empty-row">Projects are unavailable until dashboard data loads.</div>
+        ) : projects.length === 0 ? (
+          <div className="empty-state">
+            <span className="empty-icon"><FolderKanban size={22} /></span>
+            <div>
+              <h3>No projects yet</h3>
+              <p>Create a project to inspect an authorized public website.</p>
             </div>
-          ) : (
-            <div className="crawl-queue-list">
-              {activeCrawls.slice(0, 4).map((project) => {
-                const crawl = project.latestCrawl;
-                const maxPages = crawl?.maxPages ?? 0;
-                const pagesCrawled = crawl?.pagesCrawled ?? 0;
-                const progress = maxPages > 0 ? Math.min(100, Math.round((pagesCrawled / maxPages) * 100)) : 0;
+            <button type="button" className="secondary-button" onClick={() => setCreateOpen(true)}>
+              Create project
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="project-list-header">
+              <span>Project</span>
+              <span>Crawl status</span>
+              <span>Updated</span>
+            </div>
+            <div className="project-list-inner">
+              {projects.slice(0, 6).map((project) => {
+                const status = crawlStatusFor(project);
                 return (
-                  <Link className="crawl-queue-item" key={project.id} to={`/projects/${project.id}`}>
-                    <span className="crawl-queue-title">
-                      <strong>{project.name}</strong>
-                      <small className="mono">{crawl ? `${pagesCrawled} / ${maxPages} pages` : "Preparing crawl"}</small>
+                  <Link
+                    className="project-row"
+                    key={project.id}
+                    to={`/projects/${project.id}`}
+                    aria-label={`${project.name}, ${hostnameFor(project.targetUrl)}, crawl status ${statusLabel(status)}, updated ${new Date(project.updatedAt).toLocaleDateString()}`}
+                  >
+                    <span className="project-row-identity">
+                      <span className="project-icon"><Globe2 size={16} aria-hidden="true" /></span>
+                      <span className="project-row-copy">
+                        <strong>{project.name}</strong>
+                        <small className="mono">{hostnameFor(project.targetUrl)}</small>
+                      </span>
                     </span>
-                    <span className="crawl-progress-track" role="progressbar" aria-label={`${project.name} pages crawled`} aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}>
-                      <span style={{ width: `${progress}%` }} />
-                    </span>
+                    <span className={`status ${status}`}>{statusLabel(status)}</span>
+                    <time dateTime={project.updatedAt}>{new Date(project.updatedAt).toLocaleDateString()}</time>
                   </Link>
                 );
               })}
             </div>
-          )}
-        </section>
-      </div>
+          </>
+        )}
+      </section>
 
-      <div className="dashboard-grid">
-        <section className="panel">
-          <div className="panel-heading">
-            <h2>Recent projects</h2>
-            <Link className="text-button" to="/projects">View all</Link>
-          </div>
-          {loading ? (
-            <div className="empty-row">Loading projects…</div>
-          ) : projects.length === 0 ? (
-            <div className="empty-state">
-              <span className="empty-icon"><FolderKanban size={22} /></span>
-              <div>
-                <h3>No projects yet</h3>
-                <p>Create a project to inspect an authorized public website.</p>
+      {hasLoadedData && platformStatus && (
+        <section className="workspace-totals" aria-label="Workspace totals">
+          {([
+            ["Projects", platformStatus.projects],
+            ["Crawl runs", platformStatus.crawlRuns],
+            ["Reconstructions", platformStatus.reconstructionRuns],
+            ["Validations", platformStatus.validationRuns]
+          ] as Array<[string, number | undefined]>).map(([label, total]) => (
+            typeof total === "number" && (
+              <div className="workspace-total" key={label}>
+                <span>{label}</span>
+                <strong className="mono">{total.toLocaleString()}</strong>
               </div>
-              <button type="button" className="secondary-button" onClick={() => setCreateOpen(true)}>
-                Create project
-              </button>
-            </div>
-          ) : (
-            <div className="project-list-inner">
-              {projects.slice(0, 6).map((project) => (
-                <article className="project-row" key={project.id}>
-                  <Link className="project-link" to={`/projects/${project.id}`}>
-                    <span className="project-icon"><Globe2 size={17} /></span>
-                    <div>
-                      <strong>{project.name}</strong>
-                      <small>{project.targetUrl}</small>
-                    </div>
-                  </Link>
-                  <span className={`status ${project.latestCrawl?.status ?? project.status}`}>
-                    {project.latestCrawl?.status ?? project.status}
-                  </span>
-                  <time>{new Date(project.updatedAt).toLocaleDateString()}</time>
-                </article>
-              ))}
-            </div>
+            )
+          ))}
+          {lastUpdatedAt && (
+            <span className="workspace-totals-updated">
+              Snapshot <time dateTime={lastUpdatedAt.toISOString()}>{lastUpdatedAt.toLocaleTimeString()}</time>
+            </span>
           )}
         </section>
+      )}
 
-        <section className="panel">
-          <div className="panel-heading"><h2>Quick actions</h2></div>
-          <div className="quick-actions">
-            <button type="button" className="quick-action-btn" onClick={() => setCreateOpen(true)}>
-              <span><Plus size={16} /></span> Create project
-            </button>
-            <Link to="/projects">
-              <span><Boxes size={16} /></span> Browse all projects
-            </Link>
-            <Link to="/settings">
-              <span><Sparkles size={16} /></span> AI Configuration
-            </Link>
-          </div>
-        </section>
-      </div>
 
       <CreateProjectModal
         open={createOpen}
